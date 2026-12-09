@@ -42,7 +42,7 @@ Lead 的封闭保证仅覆盖继承工具；agent 自身 scope 的第三方注�
 
 执行模式集中在 `src/modes.ts`，当前仅启用 `general`：新建派发省略 `mode` 默认通用；复用省略则沿用，不能切换已有会话模式。模式贯穿持久化、预设挂载和恢复；已移除模式恢复失败并阻止推理。PPT 专用模式暂不实施，未来复用同一 Worker 生命周期。实现和验证边界见[改造记录](docs/lead-context-refactor.md)，改造前提示词见[原文快照](docs/prompt-snapshots/0.3.24-before-lead-refactor.md)。
 
-下一阶段的可配置 Worker、双路问答和 GenUI 引用设计见 [interaction-core 实施说明](docs/worker-hooks-implementation.md)，尚未进入当前运行时。
+下一阶段的可配置 Worker、双路问答和 GenUI 引用设计已迁往平级项目 `dsh-interaction-core` 的 `docs` 目录，尚未进入当前运行时。
 
 ## 工作方式
 
