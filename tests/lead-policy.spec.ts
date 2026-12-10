@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { interactionFixture } from './helpers/interaction.ts'
+import { describe, expect, it, vi } from 'vitest'
 import { renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
+import { LEAD_PRESET, WorkerCatalog, WORKER_PRESET } from '../src/workers/catalog.ts'
 import { OrchestratorService } from '../src/service.ts'
-import { leadToolAllowList } from '../src/lead-policy.ts'
 import { createConversation, createTask, type ConversationRecord, type TaskRecord } from '../src/types.ts'
 
 describe('Lead roster 提示词', () => {
@@ -12,21 +13,22 @@ describe('Lead roster 提示词', () => {
       installed: new Map(),
       resetInstalled: async () => {},
       leadTools: () => [],
-      snapshotFor: () => ({ conversations: [{
+      workerCatalog: new WorkerCatalog(),
+      conversations: () => new Map([['conv', {
+        parentSessionId: 'lead', type: 'common',
         id: 'conv', state: 'idle', title: '标题 {{ }}', outline: { summary: '摘要 {{unknown}}' },
         createdAt: '2026-11-11T00:00:00.000Z', updatedAt: '2026-11-11T00:00:00.000Z',
         activeTaskId: null, lastTaskId: 'task',
-      }] }),
+      }]]),
       taskById: () => ({ status: 'completed', prompt: '需求 {{ }}', result: '结果 {{ }} 与 {{unknown}}' }),
       schedulesOf: () => [{ status: 'pending', title: '日程 {{ }}' }],
       hostCtx: {
-        sessions: { flush: async () => {} },
-        get: () => ({ getOrigin: () => 'http://localhost' }),
+        agentPresets: { list: async () => [{ id: WORKER_PRESET }], composedPreset: () => LEAD_PRESET },
+        get: (name: string) => name === 'dshMasterInteraction' ? interactionFixture().core : undefined,
         logger: { warn: vi.fn() },
       },
     })
-    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"ok":true}')))
-    const agent = { session: { id: 'lead' }, ctx: {
+    const agent = { options: {}, session: { id: 'lead', header: {} }, ctx: {
       tools: { register: () => () => {}, restrict: () => () => {} },
       systemPrompt: { context: (section: { name: string, text: () => string, interpolate?: boolean }) => {
         sections.set(section.name, section)
@@ -47,7 +49,6 @@ describe('Lead roster 提示词', () => {
     expect(rendered).toContain('日程 {{ }}')
   })
 })
-
 describe('Worker 环境能力索引', () => {
   it('按 Worker scope 获取能力并过滤内部上报与禁用工具', async () => {
     const service = Object.create(OrchestratorService.prototype)
@@ -99,7 +100,7 @@ describe('Lead roster 动态任务信息', () => {
     }
     const service = Object.create(OrchestratorService.prototype)
     Object.assign(service, {
-      snapshotFor: () => ({ conversations: [conversation] }),
+      conversations: () => new Map([[conversation.id, conversation], ['other', { ...conversation, parentSessionId: 'another-lead', title: '不属于该 Lead' }]]),
       taskById: (id: string) => id === task.id ? task : undefined,
       schedulesOf: () => [],
     })
@@ -111,6 +112,7 @@ describe('Lead roster 动态任务信息', () => {
     const first = render()
     expect(first).toContain('当前需求：对比两家机构， 给出预约建议 [running]｜进展：查机构 — 已查到 2 家')
     expect(first).not.toContain('主题链')
+    expect(first).not.toContain('不属于该 Lead')
     expect(first).not.toContain('｜创建')
     expect(first).not.toContain('进行中：体检预约')
 
@@ -149,5 +151,3 @@ describe('Lead roster 动态任务信息', () => {
     expect(roster).not.toContain('当前需求：')
   })
 })
-
-afterEach(() => vi.unstubAllGlobals())

@@ -10,7 +10,6 @@ import {
   snapshotResultSchema,
   taskCompletedInputSchema,
   taskFailedInputSchema,
-  taskInputRequiredInputSchema,
   taskRunningInputSchema,
   taskTodoInputSchema,
   scheduleConsistencyError,
@@ -90,11 +89,11 @@ describe('工具输入 Zod 校验', () => {
     expect(taskFailedInputSchema.safeParse({ error: 'x', reasonCode: 'unknown' }).success).toBe(false)
   })
 
-  it('task_input_required 必填 questions', () => {
-    expect(taskInputRequiredInputSchema.safeParse({}).success).toBe(false)
-    expect(taskInputRequiredInputSchema.safeParse({ progressNote: '等待用户选择城市' }).success).toBe(false)
-    const parsed = taskInputRequiredInputSchema.parse({ questions: [{ question: '要蓝色还是红色？' }] })
-    expect(parsed.questions[0]?.question).toBe('要蓝色还是红色？')
+  it('task_completed 只接收实际 Core 引用形态，不接受旧 JSON 卡片', () => {
+    const uiRef = 'ui_12345678-1234-4234-8234-123456789abc'
+    expect(taskCompletedInputSchema.parse({ result: '完成', uiRef }).uiRef).toBe(uiRef)
+    expect(taskCompletedInputSchema.safeParse({ result: '完成', card: {} }).success).toBe(false)
+    expect(taskCompletedInputSchema.safeParse({ result: '完成', uiRef: 'ui_untrusted' }).success).toBe(false)
   })
 
   it('task_running 只接受 header/progressNote；各状态工具互不收对方字段', () => {
@@ -185,10 +184,9 @@ describe('工具输入 Zod 校验', () => {
 
 describe('task_* header 与 task_todo 协议', () => {
   it('header 可选，最多 8 个字；超长拒绝', () => {
-    for (const schema of [taskRunningInputSchema, taskCompletedInputSchema, taskFailedInputSchema, taskInputRequiredInputSchema] as const) {
+    for (const schema of [taskRunningInputSchema, taskCompletedInputSchema, taskFailedInputSchema] as const) {
       const base = schema === taskCompletedInputSchema ? { result: '答案' }
         : schema === taskFailedInputSchema ? { error: 'e' }
-        : schema === taskInputRequiredInputSchema ? { questions: [{ question: 'q' }] }
         : {}
       const ok = schema.safeParse(base)
       expect(ok.success).toBe(true)

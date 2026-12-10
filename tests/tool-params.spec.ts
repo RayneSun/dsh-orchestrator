@@ -5,7 +5,6 @@ import {
   DISPATCH_TOOL_PARAMETERS,
   TASK_COMPLETED_TOOL_PARAMETERS,
   TASK_FAILED_TOOL_PARAMETERS,
-  TASK_INPUT_REQUIRED_TOOL_PARAMETERS,
   TASK_RUNNING_TOOL_PARAMETERS,
   TASK_TODO_TOOL_PARAMETERS,
 } from '../src/service.ts'
@@ -13,7 +12,6 @@ import {
   dispatchInputSchema,
   taskCompletedInputSchema,
   taskFailedInputSchema,
-  taskInputRequiredInputSchema,
   taskRunningInputSchema,
   taskTodoInputSchema,
 } from '../src/types.ts'
@@ -42,7 +40,6 @@ describe('工具参数描述可被 dsh-tools DSL 编译', () => {
     ['task_running', taskRunningInputSchema, TASK_RUNNING_TOOL_PARAMETERS],
     ['task_completed', taskCompletedInputSchema, TASK_COMPLETED_TOOL_PARAMETERS],
     ['task_failed', taskFailedInputSchema, TASK_FAILED_TOOL_PARAMETERS],
-    ['task_input_required', taskInputRequiredInputSchema, TASK_INPUT_REQUIRED_TOOL_PARAMETERS],
     ['task_todo', taskTodoInputSchema, TASK_TODO_TOOL_PARAMETERS],
   ] as const)('%s 的全部嵌套字段、类型、枚举和静态必填约束与 Host 一致', (_name, input, parameters) => {
     const host = z.toJSONSchema(input, { io: 'input', unrepresentable: 'any' })
@@ -55,20 +52,18 @@ describe('工具参数描述可被 dsh-tools DSL 编译', () => {
   })
 
   it('task_* 参数能通过 DSL 编译，模型可见字段与协议一致（防 zod/DSL 双写漂移）', () => {
-    for (const parameters of [TASK_RUNNING_TOOL_PARAMETERS, TASK_COMPLETED_TOOL_PARAMETERS, TASK_FAILED_TOOL_PARAMETERS, TASK_INPUT_REQUIRED_TOOL_PARAMETERS, TASK_TODO_TOOL_PARAMETERS]) {
+    for (const parameters of [TASK_RUNNING_TOOL_PARAMETERS, TASK_COMPLETED_TOOL_PARAMETERS, TASK_FAILED_TOOL_PARAMETERS, TASK_TODO_TOOL_PARAMETERS]) {
       expect(() => parameterSchemaSpecToJsonSchema(parameters)).not.toThrow()
     }
-    expect(Object.keys(TASK_COMPLETED_TOOL_PARAMETERS)).toEqual(expect.arrayContaining(['header', 'progressNote', 'result', 'artifacts', 'card', 'scheduleId']))
-    expect(Object.keys(TASK_RUNNING_TOOL_PARAMETERS)).toContain('scheduleId')
-    expect(TASK_COMPLETED_TOOL_PARAMETERS.result.description).toContain('只阐述用户需求的最终结果')
-    expect(TASK_COMPLETED_TOOL_PARAMETERS.result.description).toContain('不写怎么做或过程性内容')
-    expect(TASK_COMPLETED_TOOL_PARAMETERS.result.description).toContain('不含文件路径')
-    expect(TASK_COMPLETED_TOOL_PARAMETERS.card.description).toContain('不复制 result 或制品正文')
-    expect(TASK_COMPLETED_TOOL_PARAMETERS.artifacts.description).toContain('仅限用户需要打开的关键制品')
+    expect(Object.keys(TASK_COMPLETED_TOOL_PARAMETERS)).toEqual(expect.arrayContaining(['header', 'progressNote', 'result', 'artifacts', 'uiRef']))
+    expect(Object.keys(TASK_RUNNING_TOOL_PARAMETERS)).not.toContain('scheduleId')
+    expect(TASK_COMPLETED_TOOL_PARAMETERS.result.description).toContain('回答用户原始需求')
+    expect(TASK_COMPLETED_TOOL_PARAMETERS.result.description).toContain('省略执行过程、工具和所有文件路径')
+    expect(TASK_COMPLETED_TOOL_PARAMETERS.result.description).toContain('展示卡和制品已表达的内容无需重复')
+    expect(TASK_COMPLETED_TOOL_PARAMETERS.uiRef.description).toContain('本次派发中 create_ui 返回的展示引用')
+    expect(TASK_COMPLETED_TOOL_PARAMETERS.artifacts.description).toContain('用户需要打开的关键制品，使用子工作区相对路径')
     expect(Object.keys(TASK_FAILED_TOOL_PARAMETERS)).toEqual(expect.arrayContaining(['header', 'progressNote', 'error', 'reasonCode']))
-    expect(Object.keys(TASK_FAILED_TOOL_PARAMETERS)).toContain('scheduleId')
-    expect(Object.keys(TASK_INPUT_REQUIRED_TOOL_PARAMETERS)).toEqual(expect.arrayContaining(['header', 'progressNote', 'questions']))
-    expect(Object.keys(TASK_INPUT_REQUIRED_TOOL_PARAMETERS)).toContain('scheduleId')
+    expect(Object.keys(TASK_FAILED_TOOL_PARAMETERS)).not.toContain('scheduleId')
     // task_todo：create.title / update.id 在 JSON Schema 层静态必填（模型漏填在平台侧就被拦）
     const schema = parameterSchemaSpecToJsonSchema(TASK_TODO_TOOL_PARAMETERS as never) as any
     expect(schema.properties.create.items.required).toContain('title')

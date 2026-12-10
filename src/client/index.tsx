@@ -1,15 +1,15 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import remoteContribution from '../remote.ts'
 import { Board } from './Board.tsx'
-import { QuestionDialog, type QuestionRequest } from './question-dialog.tsx'
+import type { BoardInteractionClient } from './interaction.ts'
 import { registerSettingsCard } from './settings-card.tsx'
 import { adoptStyles } from './styles.ts'
 import { BOARD_KIND, BOARD_REVEAL_EVENT, watchInputRequired } from './task-attention.ts'
 
 const PLUGIN_ID = '@cmjt/dsh-orchestrator'
 const TAB_ID = `${PLUGIN_ID}/board`
-export const inject = ['remote', 'slots', 'uiWorkspace', 'uiSession', 'sidebarRightTabs', 'sidebarRight', 'configForms']
+export const inject = ['remote', 'slots', 'uiWorkspace', 'sidebarRightTabs', 'sidebarRight', 'configForms', 'dshInteractionClient']
 
 function HeaderButton(props: any): React.ReactElement {
   const sessionId = String(props.sessionId ?? '')
@@ -42,6 +42,7 @@ function BoardBody(props: any): React.ReactElement {
     orchestrator={props.orchestrator}
     remoteEvents={props.remoteEvents}
     uiWorkspace={props.uiWorkspace}
+    interaction={props.interaction}
   />
 }
 
@@ -49,68 +50,13 @@ function BoardTitle(): React.ReactElement {
   return <>任务看板</>
 }
 
-function QuestionOverlay(props: any): React.ReactElement {
-  const current = props.uiSession.adapter.current
-  const sessions = props.sessions.list
-  const [sessionId, setSessionId] = useState<string | undefined>(() => current.getSnapshot().key)
-  const [sessionIds, setSessionIds] = useState<string[]>(() => Object.keys(sessions.getSnapshot().byId))
-  useEffect(() => {
-    const sync = () => setSessionId(current.getSnapshot().key)
-    sync()
-    return current.subscribe(sync)
-  }, [current])
-  useEffect(() => sessions.subscribe(() => setSessionIds(Object.keys(sessions.getSnapshot().byId))), [sessions])
-  const [requests, setRequests] = useState<Array<QuestionRequest & { sessionId: string }>>([])
-  const request = requests.find(item => item.sessionId === sessionId)
-  const [hidden, setHidden] = useState(false)
-  useEffect(() => {
-    const publish = props.publish
-    if (typeof publish !== 'function') return
-    const dispose = requests.map(item => publish({
-      key: 'orchestrator-question:' + item.id, sessionId: item.sessionId, kind: 'question',
-      requestId: item.id, title: item.questions[0]?.question ?? '待你回答', total: item.questions.length,
-    }, () => setHidden(false)))
-    return () => dispose.forEach(stop => stop())
-  }, [requests, props.publish])
-  useEffect(() => {
-    let disposed = false
-    const load = async () => {
-      if (!sessionIds.length) { setRequests([]); return }
-      try {
-        const result = await props.orchestrator.questionRequests({ sessionIds })
-        if (!disposed && result.ok) setRequests(current =>
-          current.length === result.value.length && current.every((item, index) =>
-            item.id === result.value[index].id && item.sessionId === result.value[index].sessionId
-            && JSON.stringify(item.questions) === JSON.stringify(result.value[index].questions))
-            ? current : result.value)
-      } catch { /* web reconnect */ }
-    }
-    void load()
-    const timer = setInterval(() => void load(), 1000)
-    return () => { disposed = true; clearInterval(timer) }
-  }, [props.orchestrator, sessionIds])
-  useEffect(() => setHidden(false), [request?.id])
-  if (!request || !sessionId) return <></>
-  return <>
-    {hidden && <button className="dsho-qRestore" type="button" onClick={() => setHidden(false)}>待你回答 · {request.questions[0]?.question}</button>}
-    {!hidden && <QuestionDialog key={request.id} request={request} sessionId={sessionId} onHide={() => setHidden(true)}
-      onSubmit={async answers => {
-        const result = request.taskId
-          ? await props.orchestrator.answerTaskQuestions({ childSessionId: sessionId, taskId: request.taskId, answers })
-          : await props.orchestrator.answerDirectQuestion({ sessionId, id: request.id, answers })
-        if (result.ok === false) throw new Error(result.error?.message ?? '提交失败')
-        if (!result.value.ok) throw new Error(result.value.error ?? '问题已由其他入口回答')
-        setRequests(current => current.filter(item => item.id !== request.id))
-      }} />}
-  </>
-}
-
 function registerUi(ctx: any): void {
   // $mount 创建的是独立服务键 remote.orchestrator；必须在这个 inject fiber 内取出。
   const orchestrator = ctx.remote.orchestrator
-  let publish: ((item: unknown, action: () => void) => () => void) | undefined
-  try { publish = ctx.uiSession.registerPendingInteraction?.(() => 1) }
-  catch { /* optional host capability */ }
+  const interaction = ctx.get('dshInteractionClient') as BoardInteractionClient
+  if (!interaction?.RequestView || !interaction.CardDialog || !interaction.DisplayView || !interaction.LegacyCardView) {
+    throw new Error('任务看板需要 Interaction Core 0.1.8 的交互组件')
+  }
   ctx.effect(() => ctx.sidebarRightTabs.register({
     id: TAB_ID,
     kind: BOARD_KIND,
@@ -119,10 +65,6 @@ function registerUi(ctx: any): void {
   }))
 
   ctx.effect(() => {
-    const disposeQuestion = ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-      name: 'shell.overlay', id: 'orchestrator.question-dialog', order: 40,
-      inject: () => ({ orchestrator, uiSession: ctx.uiSession, sessions: ctx.sessions, publish }),
-    }, QuestionOverlay))
     const disposeHeader = ctx.slots.inject(
       'conversation.session.header.utilities',
       () => ctx.slots.register({
@@ -145,6 +87,7 @@ function registerUi(ctx: any): void {
         orchestrator,
         remoteEvents: ctx.remote,
         uiWorkspace: ctx.uiWorkspace,
+        interaction,
       }),
     }, BoardBody))
     const disposeTitle = ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
@@ -153,7 +96,7 @@ function registerUi(ctx: any): void {
       inject: () => ({}),
     }, BoardTitle))
     return async () => {
-      for (const dispose of [disposeQuestion, disposeTitle, disposeBody, disposeHeader]) await Promise.resolve(dispose())
+      for (const dispose of [disposeTitle, disposeBody, disposeHeader]) await Promise.resolve(dispose())
     }
   })
 }
@@ -181,7 +124,7 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
   }
 
   const ui = client.inject(
-    ['remote.orchestrator', 'remote', 'remote.session', 'slots', 'uiWorkspace', 'uiSession', 'sessions', 'sidebarRightTabs', 'sidebarRight'],
+    ['remote.orchestrator', 'remote', 'remote.session', 'slots', 'uiWorkspace', 'sidebarRightTabs', 'sidebarRight', 'dshInteractionClient'],
     registerUi,
   )
   try {

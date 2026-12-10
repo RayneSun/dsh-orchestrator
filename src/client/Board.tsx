@@ -1,9 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { OrchestratorClient, SnapshotRequest } from '../remote.ts'
+import type { BoardInteractionClient } from './interaction.ts'
 import { ScheduleList } from './schedule-list.tsx'
-import { AskCard } from './question-card.tsx'
-import { QuestionDialog, type QuestionRequest } from './question-dialog.tsx'
 import { TaskBox, TagChip, ModelCredit, taskStatusLabels, shortTime, durationText } from './task-box.tsx'
 import { SchedulePane } from './schedule-pane.tsx'
 import { sortSchedules } from './schedule-ordering.ts'
@@ -25,6 +24,7 @@ interface BoardProps {
     }
   }
   uiWorkspace: any
+  interaction: BoardInteractionClient
 }
 
 function tabSessionId(useTabInfo?: BoardProps['useTabInfo']): string | undefined {
@@ -40,9 +40,20 @@ const convStateLabels: Record<string, string> = {
   provisioning: '启动中', running: '进行中', idle: '空闲', input_required: '待你操作', failed: '失败',
 }
 
-export function Board({ sessionId: propSessionId, useTabInfo, orchestrator, remoteEvents, uiWorkspace }: BoardProps): React.ReactElement {
+type BoardQuestion = { sessionId: string; requestId: string; title: string }
+type BoardQuestionDialog = { id: number; question: BoardQuestion; open: boolean }
+
+function questionKey({ sessionId, requestId }: BoardQuestion): string {
+  return JSON.stringify([sessionId, requestId])
+}
+
+export function Board({ sessionId: propSessionId, useTabInfo, ...props }: BoardProps): React.ReactElement {
   const tabSession = tabSessionId(useTabInfo)
   const sessionId = propSessionId ?? tabSession
+  return <SessionBoard key={sessionId} sessionId={sessionId} {...props} />
+}
+
+function SessionBoard({ sessionId, orchestrator, remoteEvents, uiWorkspace, interaction }: Omit<BoardProps, 'useTabInfo'>): React.ReactElement {
   const [snapshot, setSnapshot] = useState<Snapshot | undefined>()
   const requestSeq = useRef(0)
   // 用户手动折叠/展开覆盖默认行为；默认活动子会话展开、结束的折叠。
@@ -52,7 +63,8 @@ export function Board({ sessionId: propSessionId, useTabInfo, orchestrator, remo
   const [nowMs, setNowMs] = useState(() => Date.now())
   // 看板/日程双页签：切回看板即清除未读提醒点（lastSeen 记录最近查看时间）。
   const [tab, setTab] = useState<'board' | 'sched'>('board')
-  const [openQuestion, setOpenQuestion] = useState<{ request: QuestionRequest; sessionId: string }>()
+  const [questionDialog, setQuestionDialog] = useState<BoardQuestionDialog>()
+  const questionDialogId = useRef(0)
   const lastSeenAt = useRef(Date.now())
 
   useEffect(() => {
@@ -100,10 +112,6 @@ export function Board({ sessionId: propSessionId, useTabInfo, orchestrator, remo
     }
   }, [load, remoteEvents])
 
-  useEffect(() => {
-    if (openQuestion && snapshot && !snapshot.tasks.some(task => task.id === openQuestion.request.id && task.status === 'input_required')) setOpenQuestion(undefined)
-  }, [snapshot, openQuestion])
-
   const tasksByConversation = useMemo(() => {
     const map = new Map<string, TaskSnapshot[]>()
     for (const task of snapshot?.tasks ?? []) {
@@ -111,6 +119,24 @@ export function Board({ sessionId: propSessionId, useTabInfo, orchestrator, remo
     }
     return map
   }, [snapshot])
+
+  const questionsByConversation = useMemo(() => {
+    return new Map((snapshot?.conversations ?? []).map(conv => [conv.id, (tasksByConversation.get(conv.id) ?? [])
+      .flatMap(task => task.pendingRequests ?? [])
+      .map(request => ({ ...request, sessionId: conv.childSessionId }))]))
+  }, [snapshot, tasksByConversation])
+
+  useEffect(() => {
+    if (!snapshot) return
+    setQuestionDialog(current => {
+      if (!current?.open) return current
+      const { sessionId, requestId } = current.question
+      for (const questions of questionsByConversation.values()) {
+        if (questions.some(question => question.sessionId === sessionId && question.requestId === requestId)) return current
+      }
+      return { ...current, open: false }
+    })
+  }, [questionsByConversation, snapshot])
 
   const schedulesByConversation = useMemo(() => {
     const map = new Map<string, ScheduleSnapshot[]>()
@@ -159,23 +185,33 @@ export function Board({ sessionId: propSessionId, useTabInfo, orchestrator, remo
     }
   }, [orchestrator, load, showToast])
 
-  // 问题卡作答：走 answerTaskQuestions RPC，Host 恢复任务并返回同轮等待的答案。
-  const submitAnswers = useCallback(async (conv: ConversationRecord, taskId: string, answers: import('../types.ts').QuestionAnswer[]) => {
-    const result = await orchestrator.answerTaskQuestions({ childSessionId: conv.childSessionId, taskId, answers })
-    if (result.ok === false) throw new Error(result.error?.message ?? '提交失败')
-    if (result.value.ok) {
-      showToast('已回答，任务继续中')
-      void load(++requestSeq.current)
-    } else {
-      throw new Error(result.value.error ?? '提交失败')
-    }
-  }, [orchestrator, load, showToast])
+  const { CardDialog, RequestView } = interaction
+  const dialog = questionDialog && <CardDialog
+    key={questionDialog.id}
+    title="待你回答"
+    open={questionDialog.open}
+    onClose={() => setQuestionDialog(current => current?.id === questionDialog.id ? undefined : current)}
+  >
+    <RequestView sessionId={questionDialog.question.sessionId} requestId={questionDialog.question.requestId}
+      showReceipt={false}
+      onRequestChange={request => {
+        if (request?.status === 'pending') return
+        setQuestionDialog(current => current?.id === questionDialog.id && current.open ? { ...current, open: false } : current)
+      }} />
+  </CardDialog>
 
-  if (!sessionId) return <div className="dsho-board"><h2 className="dsho-title">任务看板</h2><p className="dsho-empty">无法确定主会话 ID。</p></div>
-  if (error) return <div className="dsho-board"><h2 className="dsho-title">任务看板</h2><p className="dsho-empty dsho-error" role="alert">{error}</p></div>
-  if (!snapshot) return <div className="dsho-board"><h2 className="dsho-title">任务看板</h2><p className="dsho-empty">正在加载任务看板…</p></div>
+  if (!sessionId || error || !snapshot) {
+    return <div className="dsho-board">
+      {dialog}
+      <h2 className="dsho-title">任务看板</h2>
+      {error
+        ? <p className="dsho-empty dsho-error" role="alert">{error}</p>
+        : <p className="dsho-empty">{sessionId ? '正在加载任务看板…' : '无法确定主会话 ID。'}</p>}
+    </div>
+  }
   if (snapshot.conversations.length === 0) {
     return <div className="dsho-board">
+      {dialog}
       <h2 className="dsho-title">任务看板</h2>
       <div className="dsho-empty">还没有子会话。向主控助理提出需要执行的任务后，这里会显示每个子会话的状态和任务进度。</div>
     </div>
@@ -196,13 +232,7 @@ export function Board({ sessionId: propSessionId, useTabInfo, orchestrator, remo
   }
 
   return <div className="dsho-board">
-    {openQuestion && <QuestionDialog key={openQuestion.request.id} request={openQuestion.request} sessionId={openQuestion.sessionId}
-      onHide={() => setOpenQuestion(undefined)} onSubmit={async answers => {
-        const conv = snapshot.conversations.find(item => item.childSessionId === openQuestion.sessionId)
-        if (!conv) throw new Error('来源会话不存在')
-        await submitAnswers(conv, openQuestion.request.id, answers)
-        setOpenQuestion(undefined)
-      }} />}
+    {dialog}
     <h2 className="dsho-title">任务看板 · {snapshot.conversations.length} 个子会话</h2>
     <div className="dsho-tabs" role="tablist">
       <button type="button" role="tab" aria-selected={tab === 'board'} className={`dsho-tab${tab === 'board' ? ' on' : ''}`} onClick={() => switchTab('board')}>
@@ -232,7 +262,8 @@ export function Board({ sessionId: propSessionId, useTabInfo, orchestrator, remo
       const headState = latest ? latest.status : conv.state
       const collapsed = collapsedOverride[conv.id] ?? !active
       const toggle = (): void => setCollapsedOverride(prev => ({ ...prev, [conv.id]: !collapsed }))
-      const awaitingInput = tasks.find(task => task.status === 'input_required' && (task.questions?.length ?? 0) > 0)
+      const questions = questionsByConversation.get(conv.id) ?? []
+      const awaitingInput = questions.length > 0
       const convSchedules = schedulesByConversation.get(conv.id) ?? []
       return <section
         className={`dsho-conv${active && !awaitingInput ? ' dsho-conv-active' : ''}${collapsed ? ' dsho-conv-collapsed' : ''}${awaitingInput ? ' dsho-conv-attention' : ''}`}
@@ -248,7 +279,7 @@ export function Board({ sessionId: propSessionId, useTabInfo, orchestrator, remo
         >
           <span className="dsho-chevron" aria-hidden />
           {silentConv && <TagChip kind="silent" title="静默工作流：终态不会通知主会话" />}
-          {conv.hasActiveSchedule && <TagChip kind="scheduled" title="绑定了定时任务：到点自动触发并上报" />}
+          {conv.hasActiveSchedule && <TagChip kind="scheduled" title="本会话有活动定时任务，到点在子会话触发" />}
           <span className="dsho-convTitle" title={conv.title}>{conv.title}</span>
           <span className={`dsho-badge dsho-badge-${headState}`}>{taskStatusLabels[headState] ?? convStateLabels[headState] ?? headState}</span>
           <button className="dsho-open" type="button" onClick={event => {
@@ -266,7 +297,15 @@ export function Board({ sessionId: propSessionId, useTabInfo, orchestrator, remo
           }}>打开子会话</button>
         </header>
         {/* 折叠态也恒显：问题卡 + 用户待办（会话头之下、任务区之外） */}
-        {awaitingInput && <AskCard key={awaitingInput.id} task={awaitingInput} onOpen={() => setOpenQuestion({ request: { id: awaitingInput.id, taskId: awaitingInput.id, questions: awaitingInput.questions ?? [] }, sessionId: conv.childSessionId })} />}
+        {questions.map(question => <button key={questionKey(question)} type="button"
+          className="dsho-ask dsho-askEntry" onClick={() => {
+            const id = ++questionDialogId.current
+            setQuestionDialog(current => current ?? { id, question, open: true })
+          }}>
+          <span className="dsho-askIcon" aria-hidden>?</span>
+          <span><b>待你回答</b><small title={question.title}>{question.title}</small></span>
+          <span>打开</span>
+        </button>)}
         {convSchedules.length > 0 && <ScheduleList schedules={convSchedules} onToggle={toggleSchedule} showToast={showToast} onOpenAttachment={(_schedule, path) => void openArtifact(conv, path)} />}
         {collapsed && latest && <div className="dsho-collapsedTime">
           <span>最新任务 · 创建 {shortTime(latest.createdAt)}{(() => { const d = durationText(latest, nowMs); return d ? ` · ${d}` : '' })()}</span>
@@ -275,7 +314,7 @@ export function Board({ sessionId: propSessionId, useTabInfo, orchestrator, remo
         <div className="dsho-body"><div>
           <div className="dsho-bodyInner">
             {conv.workspaceName && <div className="dsho-meta">工作区：{conv.workspaceName}</div>}
-            <TaskBox conv={conv} tasks={tasks} nowMs={nowMs} onOpenArtifact={openArtifact} />
+            <TaskBox conv={conv} tasks={tasks} nowMs={nowMs} onOpenArtifact={openArtifact} interaction={interaction} />
           </div>
         </div></div>
       </section>

@@ -3,7 +3,7 @@ import { conversationSchema, scheduleObjectSchema, taskSchema } from './types.ts
 
 export const orchestratorDomain = defineDomain({
   name: 'orchestrator',
-  // 拍平协议与旧记录不兼容：升级前备份旧域，新版本从空域开始。
+  // v3 延用拍平后的记录格式，历史读取兼容由各表 schema 处理。
   version: 3,
   layout: 'per-record',
   tables: {

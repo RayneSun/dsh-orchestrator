@@ -1,4 +1,4 @@
-import type { BlockReasonCode, ConversationRecord, DeliveryToggles, QuestionAnswer, QuestionItem, TaskRecord, TaskStatus, TaskRunningInput, TaskCompletedInput, TaskFailedInput, TaskInputRequiredInput } from './types.ts'
+import type { BlockReasonCode, ConversationRecord, DeliveryToggles, TaskRecord, TaskStatus, TaskRunningInput, TaskCompletedInput, TaskFailedInput } from './types.ts'
 import { defaultDeliveryToggles, terminalTaskStatuses } from './types.ts'
 import { isUnfinishedTask } from './task-lifecycle.ts'
 
@@ -12,7 +12,7 @@ export class StateError extends Error {
 const transitions: Record<TaskStatus, readonly TaskStatus[]> = {
   queued: ['running', 'input_required', 'completed', 'failed', 'interrupted'],
   running: ['running', 'input_required', 'completed', 'failed', 'interrupted'],
-  input_required: [],
+  input_required: ['running', 'input_required'],
   completed: [],
   failed: [],
   interrupted: [],
@@ -67,7 +67,7 @@ export function activateConversation(conv: ConversationRecord, taskId: string, a
 
 /**
  * input_required 阻塞等待作答：会话聚合状态同步为待决策（消费方约定非 idle 会话读 Conversation.state），
- * 但轮次未结束——activeTaskId 保留，作答后由 answerTaskQuestions 回 running 并重开同一 TaskRun。
+ * 但轮次未结束——activeTaskId 保留，Core 无待答请求后回 running 并重开同一 TaskRun。
  */
 export function awaitingConversation(conv: ConversationRecord, at = new Date().toISOString()): ConversationRecord {
   return { ...touch(conv, at), state: 'input_required' }
@@ -142,10 +142,10 @@ export function statusConcludesTurn(status: string | undefined): boolean {
   return status === 'completed' || status === 'failed'
 }
 
-/** 四个状态上报工具的输入（已拍平，与存储同形）：必填差异字段收敛到 1 个。 */
+/** 任务状态变化及 Core 待答投影。 */
 export type TaskTransitionInput =
   | ({ status: 'running' } & TaskRunningInput)
-  | ({ status: 'input_required', questions: QuestionItem[] } & Omit<TaskInputRequiredInput, 'questions'>)
+  | ({ status: 'input_required', pendingRequests: NonNullable<TaskRecord['pendingRequests']> } & TaskRunningInput)
   | ({ status: 'completed' } & TaskCompletedInput)
   | ({ status: 'failed' } & TaskFailedInput)
 
@@ -165,114 +165,14 @@ export function transitionTask(task: TaskRecord, input: TaskTransitionInput, at 
     // 拍平存储：终态字段整体重写，非对应终态字段清空（同一 TaskRun 只保留最后一份终态数据）。
     result: isCompleted ? input.result : undefined,
     artifacts: isCompleted ? input.artifacts : undefined,
-    card: isCompleted ? input.card : undefined,
-    questions: isInputRequired ? input.questions : task.answers?.length ? task.questions : undefined,
-    answers: isInputRequired ? undefined : task.answers,
+    uiRef: isCompleted ? input.uiRef : undefined,
+    questionRequestId: undefined,
+    pendingRequests: isInputRequired ? input.pendingRequests : undefined,
     error: isFailed ? input.error : undefined,
     reasonCode: isFailed ? input.reasonCode : undefined,
     ...terminal
       ? { endedAt: at, delivery: withTerminalDelivery(task, input.status) }
       : { startedAt: task.startedAt ?? at },
-  }
-}
-
-/** 同一原生定时任务再次触发时覆盖它已有的完成结果，不开放通用的 completed → completed。 */
-export function overwriteScheduledCompletion(
-  task: TaskRecord,
-  input: TaskCompletedInput,
-  options: { scheduleId: string; startedAt: string },
-  at = new Date().toISOString(),
-): TaskRecord {
-  if (task.status !== 'completed' || !task.scheduleIds.includes(options.scheduleId)) {
-    throw new StateError('invalid_scheduled_completion', `task ${task.id} cannot accept completion for schedule ${options.scheduleId}`)
-  }
-  return {
-    ...touch(task, at),
-    // 每一次定时触发都是新执行；未上报新标题/进展时清除上一轮文案，折叠态直接展示本次结果。
-    header: input.header,
-    progressNote: input.progressNote,
-    result: input.result,
-    artifacts: input.artifacts,
-    card: input.card,
-    questions: undefined,
-    answers: undefined,
-    progressSteps: [],
-    error: undefined,
-    reasonCode: undefined,
-    cancelledReason: undefined,
-    lastScheduleId: options.scheduleId,
-    startedAt: options.startedAt,
-    endedAt: at,
-    delivery: withTerminalDelivery(task, 'completed'),
-  }
-}
-
-/** 定时来源的完整状态机：允许新一轮 running/input_required/completed/failed，且只作用于关联 Task。 */
-export function transitionScheduledTask(
-  task: TaskRecord,
-  input: TaskTransitionInput,
-  options: { scheduleId: string; startedAt: string },
-  at = new Date().toISOString(),
-): TaskRecord {
-  if (!task.scheduleIds.includes(options.scheduleId)) {
-    throw new StateError('invalid_scheduled_transition', `task ${task.id} cannot accept update for schedule ${options.scheduleId}`)
-  }
-  if (task.status === 'completed' && input.status === 'completed') {
-    return overwriteScheduledCompletion(task, input, options, at)
-  }
-  if (task.status === 'input_required') {
-    throw new StateError('invalid_scheduled_transition', `task ${task.id} is still awaiting user input`)
-  }
-  if (isTerminal(task.status)) {
-    // 上一次定时执行已经结束：先重开同一 Task，再应用本次上报，不产生新的任务记录。
-    const reopened: TaskRecord = {
-      ...task,
-      status: 'running',
-      header: undefined,
-      progressNote: undefined,
-      result: undefined,
-      artifacts: undefined,
-      card: undefined,
-      questions: undefined,
-      answers: undefined,
-      progressSteps: [],
-      error: undefined,
-      reasonCode: undefined,
-      cancelledReason: undefined,
-      lastScheduleId: options.scheduleId,
-      startedAt: options.startedAt,
-      endedAt: undefined,
-      delivery: undefined,
-    }
-    return transitionTask(reopened, input, at)
-  }
-  return transitionTask({
-    ...task,
-    lastScheduleId: options.scheduleId,
-    startedAt: options.startedAt,
-  }, input, at)
-}
-
-/**
- * 用户作答后 Host 重开同一 TaskRun（input_required → running，不走普通 transition 校验）：
- * 保留原任务的进展与轮次，看板上表现为同一轮继续执行。
- */
-export function resumeTaskWithAnswers(
-  task: TaskRecord,
-  answers: QuestionAnswer[],
-  at = new Date().toISOString(),
-): TaskRecord {
-  if (task.status !== 'input_required') {
-    throw new StateError('task_not_awaiting_input', `task ${task.id} is not awaiting user input`)
-  }
-  return {
-    ...touch(task, at),
-    status: 'running',
-    questions: task.questions,
-    answers,
-    endedAt: undefined,
-    delivery: undefined,
-    progressNote: '收到回答，继续执行',
   }
 }
 
@@ -286,6 +186,8 @@ export function failTask(
   return {
     ...touch(task, at),
     status: 'failed',
+    questionRequestId: undefined,
+    pendingRequests: undefined,
     error,
     ...options.reasonCode ? { reasonCode: options.reasonCode } : {},
     endedAt: at,
@@ -299,6 +201,8 @@ export function interruptTaskAfterRestart(task: TaskRecord, at = new Date().toIS
   return {
     ...touch(task, at),
     status: 'interrupted',
+    questionRequestId: undefined,
+    pendingRequests: undefined,
     cancelledReason: '服务重启导致执行中断，已有进展已保留',
     endedAt: at,
     delivery: undefined,
@@ -311,6 +215,8 @@ export function interruptTaskForRevision(task: TaskRecord, reason: string, at = 
   return {
     ...touch(task, at),
     status: 'interrupted',
+    questionRequestId: undefined,
+    pendingRequests: undefined,
     cancelledReason: reason,
     delivery: undefined,
     endedAt: at,

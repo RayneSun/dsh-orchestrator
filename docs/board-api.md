@@ -1,16 +1,30 @@
-# dsh-orchestrator 任务看板数据接口（v0.3.24）
+# dsh-orchestrator 任务看板数据接口（v0.3.25-alpha.9）
 
 > 面向下游（移动端 App）开发者。本文档描述 DSH Orchestrator 插件在 DSH Web（默认 `http://127.0.0.1:3080`）中暴露的任务看板数据结构、状态定义、同步机制与展示建议。
 > 当前完整契约与字段变更均在本文；历史发布记录仅供追溯。
 
 **⚠️ v0.3.18 → v0.3.19 破坏性变化（下游必读）**：
-1. **Task 字段拍平**：`task.report = { result, artifacts?, card? }` 拆为顶层 `task.result / task.artifacts / task.card`；`task.fail = { error, reasonCode? }` 拆为顶层 `task.error / task.reasonCode`。旧包裹字段不再输出。
-2. **Worker 上报协议拆分**：单工具 `task_update` 拆为状态工具 `task_running / task_input_required / task_completed / task_failed`，待办/日程由独立工具管理（当前名为 `task_todo`）；`schedules` 不再挂在状态上报中。状态枚举与 snapshot 结构除上述拍平外不变。
-3. **不兼容旧会话**：升级后domain v3 不加载旧域的 Conversation/Task/Schedule；旧 ID 不可复用，升级前备份旧域并停用旧 Worker 定时任务。三个 RPC 方法名与请求不变，snapshot 的 Task 字段结构已变化。
+1. `task.report` 中的 `result`、`artifacts`、`card` 和 `task.fail` 中的 `error`、`reasonCode` 移到 Task 顶层。
+2. 原 `task_update` 拆为四个状态上报工具，用户日程由独立工具维护。
+3. domain v3 从新的存储域启动。升级前备份 v1/v2 存储并停用旧 Worker 定时任务。
 
-**0.3.24 后待发布的提问协议变更**：问题和选项新增媒体预览，Host 为问题/选项补 `id`；新作答的 `answers[].selected` 改存选项 ID，不再存 label。旧任务读盘时会补问题/选项 ID，但旧答案中的 label 原样保留，不会伪造为新 ID。下游读取历史答案时需同时识别两种值；完整字段、作答链路及迁移说明见 §4、§11。
+**v0.3.25-alpha.1** 使用 Interaction Core 0.1.5。新任务的待答由 `pendingRequests` 投影，展示由 `uiRef` 引用。Conversation 保存 Worker `type` 与 `preset`，domain v3 的旧 `general` 和缺类型记录按 `common` 读取。历史问题、答案和卡片仍可读取。
 
-**当前工作区待发布变更**：Conversation 新增 `mode`，旧 domain v3 记录缺字段按 `general` 读取；不新增存储域。派发协议见下文；PPT 暂不启用。
+**v0.3.25-alpha.2** 移除自动加载的个人记忆插件和 Lead 记忆门控。看板接口与任务存储契约沿用 alpha.1。
+
+**v0.3.25-alpha.3** 使用 Interaction Core 0.1.6 的弹框和问答卡动效，修复并发推理时 Lead 派发成功却显示本轮失败的问题。看板接口和存储契约沿用 alpha.2。
+
+**v0.3.25-alpha.4** 新问题自动展开任务看板。从看板点击待答入口后才会打开答题框。看板接口和存储契约沿用 alpha.3。
+
+**v0.3.25-alpha.5** 使用 Interaction Core 0.1.7 的深色配色和退场动画。侧栏回答完成后，弹框在退出动画结束时卸载。看板接口和存储契约沿用 alpha.4。
+
+**v0.3.25-alpha.6** 使用 Interaction Core 0.1.8。专项工具和使用说明按受管轮次挂载。看板接口和存储契约沿用 alpha.5。
+
+**v0.3.25-alpha.7** 保留临时停用类型的 Worker 会话绑定，重新启用同一预设后可继续派发。看板字段和存储格式沿用 alpha.6。
+
+**v0.3.25-alpha.8** 按 Worker 当前可用的专项工具注入独立提示词。失效的专项提示词从后续模型输入移除。看板字段和存储格式沿用 alpha.7。
+
+**v0.3.25-alpha.9** 仅在当前主控根预设开放派发与路由查询工具。切换到其他预设会卸载主控工具及策略。看板接口和存储格式沿用 alpha.8。
 
 ## 1. 接入方式
 
@@ -41,20 +55,7 @@
 | 响应 | `{ "ok": true }`；scheduleId 不存在时抛错 |
 | 说明 | 目标状态只接受 pending / done；done 写 `completedBy: "user"`，pending 清除 completedBy。RPC 不检查原状态；Web 对 cancelled 禁用勾选，App 应遵循相同规则，不可请求设置 cancelled |
 
-**answerTaskQuestions**（问题卡作答）：
-
-| 项 | 值 |
-|---|---|
-| 远程方法 | `orchestrator/answerTaskQuestions` |
-| 请求 | `{ "childSessionId": "<子会话 sessionId>", "taskId"?: "<问题所属 taskId>", "answers": QuestionAnswer[] }` |
-| 响应 | `{ "ok": true, "taskId": "task_<uuid>" }`，失败为 `{ "ok": false, "error": string }` |
-| 行为 | 显式 taskId 时只接受该任务；目标任务必须仍是 `input_required`，先答先赢。Host resolve 挂起的工具调用；定时任务与另一个 activeTask 并存时不会抢占 activeTaskId。selected 使用 option.id。 |
-
-**questionRequests**（待答请求）：请求 `{ "sessionId": "<会话 sessionId>" }`，或批量请求 `{ "sessionIds": string[] }`；仅返回指定会话的待答请求。响应 `[{ "id": string, "sessionId": string, "taskId"?: string, "questions": QuestionItem[] }]`。Worker 的 `id/taskId` 均为任务 ID；Lead 会话请求没有 `taskId`，`id` 是临时请求 ID。未等待时返回空数组。客户端用会话列表中的会话 ID 批量查询并同步黄色待回答状态，弹窗只展示当前会话的问题。
-
-**answerDirectQuestion**（Lead 会话作答）：请求 `{ "sessionId": string, "id": string, "answers": QuestionAnswer[] }`，响应 `{ "ok": boolean, "error"?: string }`。传入 `questionRequests` 给出的请求 ID；回答不写 Task/snapshot，模型工具返回的 `selected` 是选项 **label**，与 RPC 请求里的选项 **id** 不同。
-
-**媒体预览 GET**：`/api/orchestrator/question-media?session=…&id=…&source=…`。三个查询参数分别是会话 ID、上述请求 ID、问题中声明的相对路径；仅请求仍在等待且路径属于该问题时可读取。成功返回媒体 MIME 与 `Accept-Ranges: bytes`，支持单段 `Range`（206）；非法范围 416，不存在/无权访问 404。客户端应对路径和查询参数 URL 编码，不自行拼接本机绝对路径。
+作答和媒体由 Core 的 `dshInteraction` 远程服务提供。以 `Conversation.childSessionId` 与 `Task.pendingRequests[].requestId` 订阅共享请求，提交时携带当前 `revision`。Core 仲裁首份有效答复，关闭视图不会取消等待。
 
 上述 RPC 在 Web Remote 客户端另包一层传输结果：成功为 `{ok:true,value:<响应>}`，传输失败为 `{ok:false,error:{message?:string}}`；不要把传输层 `ok` 与方法自身的 `ok` 混淆。
 
@@ -71,27 +72,26 @@
 | id | string | `conv_<uuid>` |
 | childSessionId | string | 子会话 DSH 会话 ID；跳转子会话、问题卡作答都用它 |
 | parentSessionId | string | 所属主会话 ID（与请求参数一致） |
-| mode | string | 执行模式；当前仅 general；旧记录缺字段默认 general，未知值保留供恢复诊断 |
+| type | string | Worker 类型，旧 general 映射到 common。未知值保留供诊断 |
+| preset | string? | 新建时绑定的宿主预设。旧 common 按内置预设读取 |
 | title | string | 子会话标题（默认=首个任务主题，复用派发可同步更新） |
 | workspaceName | string? | 子工作区目录名（英文 slug，位于主工作区内） |
 | workspaceDir | string? | 子工作区绝对路径（移动端一般不展示） |
 | outline.summary | string | 最近 dispatch 主题链，Host 用 `'｜'` 拼接，最多保留 5 个；供 API 回溯，roster 不读取此字段，也不再由 Worker 上报。outline 仅剩此一个字段（v0.3.17 起大纲死字段 keyFacts/entities/tags/artifacts/openQuestions 删除） |
 | activeTaskId | string \| null | 当前进行中的任务 ID |
 | lastTaskId | string \| null | 最近一次任务 ID |
-| state | ConversationState | 会话聚合状态：`provisioning / running / idle / input_required / failed`。生命周期：活动任务上报 `input_required` 时同步为该值（`activeTaskId` 保留，轮次未结束）；作答后回 `running`；`completed / failed / interrupted` settle 回 `idle` |
+| state | ConversationState | `provisioning / running / idle / input_required / failed`。活动任务有 Core 待答时保留 `activeTaskId` 并进入 `input_required`，最后一项待答结束后回 `running`。正常结算后回 `idle` |
 | revision | number | 乐观锁版本号，任意字段变化时 +1 |
 | hasActiveSchedule | boolean | 仅 snapshot 投影字段（不落库）：任一原生活动 schedule 为 true，否则明确为 false；App 可据此渲染 ⏰ |
 | createdAt / updatedAt | string(ISO 8601) | 创建/更新时间 |
 
 ### 2.1 模型派发协议（非看板 RPC）
 
-`orchestrator_dispatch` 可选 `mode`，当前枚举只有 `general`；模型可见 DSL 与 Host Zod 同步。新建省略默认 general，复用省略沿用已保存模式，显式相同允许，显式不同在中断/写入前报错；不借改单切模式。dispatch 成功仍仅返回 conversationId，`orchestrator_get` 的会话投影增加 mode。
-
-未知存储模式不静默转为 general：恢复将其未完成任务标 failed（reasonCode=configuration）、会话标 failed，保留模式值和已存在的终态 outbox；打开或定时唤醒该 Worker 时拒绝推理。创建与预设挂载均从集中模式表解出 preset。
+`orchestrator_dispatch` 可选 `type`。新建省略默认为 common，复用省略沿用持久绑定。Host 校验预设实际可用且与存量绑定匹配。派发成功返回 conversationId，`orchestrator_get` 投影会话类型。
 
 ## 3. Task（子任务 / TaskRun）
 
-Task 是子会话内的一条工作记录（一次 dispatch / 一次改单，或未关联 schedule 的首次上报）。同一 Task 关联的定时任务再次触发时覆盖原完成结果，不新增 Task。
+Task 是子会话内的一条工作记录（一次 dispatch 或改单）。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -105,11 +105,12 @@ Task 是子会话内的一条工作记录（一次 dispatch / 一次改单，或
 | status | TaskStatus | 任务状态，见 §6 |
 | header | string? | 极简状态标题（新上报输入限制 ≤8 字；存储读取不限制旧值长度；折叠态/手机端主展示） |
 | progressNote | string? | 一句话进展汇报（拟人风格，实时刷新） |
-| questions | QuestionItem[]? | `input_required` 时必填，结构化问题，见 §4 |
-| answers | QuestionAnswer[]? | 问题卡作答留痕；Host 恢复 running 前写入，同轮继续 |
+| pendingRequests | `{ requestId: string, title: string }[]?` | 当前任务关联的 Core 待答摘要，以 Worker 会话为读取范围 |
+| questions / answers | array? | 旧任务的只读问题与答案留痕 |
 | result | string? | `completed` 时必填：只阐述用户需求的最终结果，不写怎么做，不含过程性内容或文件路径，不重复 card/制品内容 |
 | artifacts | string[]? | completed 关键制品文件（子工作区相对路径），由 Lead 通过 present 交付 |
-| card | Record<string, unknown>? | completed 的 dsh-ui 展示卡片 JSON（≤16KB，禁围栏嵌套） |
+| uiRef | string? | Core 展示引用。仅在授权后可在目标 Lead 会话读取 |
+| card | Record<string, unknown>? | 旧任务的只读展示卡片 JSON |
 | requestedModel | string? | 本轮最后一次推理实际传入的模型 ID，由 Host 从 DSH `assistant/message` 自动采集 |
 | responseModel | string? | 本轮最后一次推理的上游返回模型 ID；为空或缺失时不保存，用于识别网关路由 |
 | error | string? | `failed` 时必填：失败原因 |
@@ -119,15 +120,15 @@ Task 是子会话内的一条工作记录（一次 dispatch / 一次改单，或
 | silent | boolean | 会话/任务是否静默；true 时终态不向主会话投递 |
 | scheduled | boolean? | 历史兼容字段；不再新增写入，也不驱动看板时钟 |
 | scheduleIds | string[] | 当前 Task 创建或关联过的原生 schedule ID；一个 Task 可含多个，删除 schedule 后仍保留历史关联 |
-| lastScheduleId | string? | 最近一次定时上报的来源 schedule ID |
+| lastScheduleId | string? | 历史定时上报来源，兼容读取 |
 | hasActiveSchedule | boolean | 仅 snapshot 投影（不落库）：scheduleIds 中存在原生活动 schedule 为 true，否则明确为 false；App 可在该 Task 上渲染 ⏰ |
 | delivery | Delivery? | 终态投递回执，见 §9；silent 不产生 |
 | revision | number | 任务版本号，每次更新 +1 |
 | createdAt / updatedAt | string(ISO 8601) | 创建/更新时间 |
-| startedAt | string(ISO 8601)? | 第一次进入 running 的时间；定时覆盖时更新为本轮消息接收时间 |
+| startedAt | string(ISO 8601)? | 第一次进入 running 的时间 |
 | endedAt | string(ISO 8601)? | completed/failed/interrupted 的结束时间；input_required 等待期间不设置 |
 
-定时关联与覆盖规则：Host 自动配对 Worker 原生 `schedule_create` 的调用与结果并写入 `scheduleIds`，Worker 不需要手工上报关联。单条定时消息由 Host 自动识别来源；批量定时消息的每次 `task_running / task_input_required / task_completed / task_failed` 都必须显式携带当前批次内的 `scheduleId`。找不到关联 Task 时才创建 ad-hoc Task；更新或轮次结束结算某个定时 Task 不会改变同会话另一个 activeTask。
+Host 配对原生 `schedule_create` 的调用与结果并更新 `scheduleIds`。派发使用绑定 Task，定时来源只在可以唯一定位时建立关联。原生定时轮次在 Worker 会话独立执行。
 
 `requestedModel` / `responseModel` 是 Host 生成的只读元数据，**不属于任何 `task_*` 工具的输入字段**。看板模型来源按以下规则计算，下游建议复用同一规则：
 
@@ -135,34 +136,13 @@ Task 是子会话内的一条工作记录（一次 dispatch / 一次改单，或
 - 两者一致，或 `responseModel` 为空/缺失：显示 `requestedModel`。
 - `requestedModel` 缺失（旧任务或尚未产生模型响应）：不展示模型来源。
 
-## 4. QuestionItem 与 QuestionAnswer
+## 4. Interaction Core 问答与展示
 
-```ts
-QuestionItem = {
-  id: string           // 输入可省略；Host 按顺序补 q1/q2/…；最长 40 字符
-  question: string     // 必填，问题正文，最多 2000 字符
-  header?: string      // 分组标题，最多 60 字符
-  detail?: string      // 补充说明，最多 1000 字符
-  media?: MediaItem[]  // 问题主体素材，最多 12 项；如三图整体评价
-  options?: { id: string, label: string, description?: string, preview?: MediaItem }[] // 最多 10 项
-  multi_select?: boolean // 默认 false；无 options 时为自由输入
-}
-QuestionAnswer = {
-  id: string           // 对应 QuestionItem.id
-  selected: string[]   // RPC/Task 记录中为 option.id；默认 []，最多 10 项
-  custom?: string      // 自定义回答或补充原因，最多 2000 字符
-}
-```
+Worker 使用 Core 的 `request_user_input` 或业务 `ask`。看板在 Worker 会话上下文挂载 `RequestView`，使用同一个 `requestId`。任一入口有效作答后关闭该请求的弹框。只要同一任务还有待答请求，任务保持 `input_required`。
 
-选项的 `label` 必填（最多 100 字符），`description` 最多 300 字符；`id` 输入可省略，Host 在每道题内按顺序补 `o1/o2/…`（最长 40 字符）。一次调用需提交 1–10 道题，问题 ID、同题的选项 ID 和 label 不得重复。每题必须有一份回答，`selected` 不得重复或越出该题选项；单选最多一项，多选由 `multi_select` 开启；不选时须提供非空 `custom`。模型无需手填任何 ID，客户端按归一化后的请求作答。
+Lead 自己的通用提问仅显示在 Lead 会话。Core 处理等待、作答、媒体与撤销，停止和改单时未回答的请求失效。重启后的历史交互只读。
 
-`MediaItem = { kind: 'image' | 'audio' | 'video' | 'file', source: string, caption?: string, poster?: string }`。媒体可放在问题主体 `media[]`，或选项的 `preview`；同一素材不要重复放两处。两者都使用调用会话工作区相对路径，`source/poster` 最长 500 字符，禁止绝对路径和 `..`；`caption` 最多 200 字符。`poster` 用于视频封面。Host 在等待前验证资源存在、realpath 不越界、普通文件且不超过 100 MiB；仅支持 PNG/JPEG/WebP/GIF、MP3/WAV/OGG、MP4/WebM、PDF/TXT 后缀。URL/内联 HTML 尚未开放，输入 `kind: 'url'/'html'` 会被拒绝；不执行嵌入脚本。
-
-选项预览中的图片可直接点击整张选项卡选中（键盘 Enter/空格同理）；问题主体的图片可单独打开，音视频播放和文件打开不等于作答。看板仅显示问题入口，完整弹窗与会话内共享；用户可收起稍后回答，**收起不取消等待**。一处作答后其他入口消失。媒体加载失败应保留文字问题及选项。
-
-**Worker**：`task_input_required({questions:[...]})` 将 Task 置为 `input_required`，阻塞到用户回答；看板/Worker 会话都调用同一作答路由。工具返回包含 `ok: true`、`status: "input_required_answered"` 和 `answers`；例如 `{ "ok": true, "status": "input_required_answered", "answers": [{ "id": "q1", "selected": ["o2"] }] }`，Worker 同轮继续。**Lead 会话**：增强版 `ask_user_question` 输入同样的 `questions`，复用弹窗但不写 Task/snapshot；工具返回 `{ "answers": [...] }`，其中 `selected` 为选项 label。Lead 会话问题不进入任务看板。两种工具均无产品级超时；停止、改单、工具取消或服务卸载会解除等待，不能承诺进程重启后恢复原工具 Promise；Host 重启后遗留 `input_required` 转为 `interrupted`，不投递 Lead。
-
-示例：二选一时把图片放在各选项的 `preview` 中，点击图片即选该项；评估三张图片的**整体**风格时把三张放在 `media[]`，选项仅写「可行／不可行」。同一素材不应在问题主体与选项内重复渲染。
+`uiRef` 由 Worker 执行中的 `create_ui` 创建。Orchestrator 验证归属后在终态保存引用，向 Lead 投递前授予指定展示和必要素材的只读访问。看板只读展示旧任务的题干、选项、答复及素材名称。旧相对路径缺少已归档的 Core 媒体授权，历史看板仅展示素材名称。只有旧 `card` 的待投递任务会把正文与制品回投给 Lead，卡片仍可通过看板回看。
 
 ## 5. Schedule（用户日程）
 
@@ -207,24 +187,24 @@ QuestionAnswer = {
 |---|---|---|
 | queued | 已入队，Worker 轮次未开始 | — |
 | running | 执行中 | header / progressNote / progressSteps |
-| input_required | 待用户操作（阻塞工具，看板 + 子会话共享弹窗双入口作答） | questions 必填 |
+| input_required | 待用户操作。子会话显示内嵌问答，看板提供同一请求的弹框入口 | pendingRequests |
 | completed | 完成 | result 必填 |
 | failed | 失败（含系统阻碍） | error 必填；系统阻碍加 reasonCode |
 | interrupted | 改单接管、用户手动停止或重启恢复 | cancelledReason |
 
-**Worker 上报协议（v0.3.19 起 5 个独立工具，单工具 `task_update` 已删除）**：
+**受管 Worker 工具**
 
 ```txt
-task_running        { header?, progressNote?, scheduleId? }
-task_input_required { header?, progressNote?, scheduleId?, questions: QuestionItem[] ★ }   阻塞调用，返回用户答案
-task_completed      { header?, progressNote?, scheduleId?, result: string ★, artifacts?, card? }   终态，本轮立即结束
-task_failed         { header?, progressNote?, scheduleId?, error: string ★, reasonCode? }          终态，本轮立即结束
+task_running        { header?, progressNote? }
+task_completed      { header?, progressNote?, result: string ★, artifacts?, uiRef? }   成功终态
+task_failed         { header?, progressNote?, error: string ★, reasonCode? }          失败终态
 task_todo           { create?: ScheduleNew[], update?: ScheduleUpdate[] }   日程 CRUD，与任务状态无关
 ```
 
-- `task_input_required` 为阻塞调用，返回值含 `{ ok: true, status: "input_required_answered", answers: [{id, selected, custom?}] }`，Worker 同轮继续。四个状态工具都可带 `scheduleId`：只在原生定时消息触发的轮次有效；单条来源可省略，批量来源每次上报必填对应 ID。普通派发任务不得填写。
-- `task_completed / task_failed` 为终态：提交成功后 Worker 本轮不再推理；无活动任务的定时触发轮次只允许 `task_completed`。queued/running 任务本轮未提交终态但子会话仍有活动原生定时任务时，Task 与 Conversation.activeTaskId 保持原状，等待下一轮继续上报；无活动定时任务或查询失败时仍按未提交终态判 `failed`。`input_required` 的阻塞调用不能跨轮次恢复，轮次结束仍按原规则结算并清理问题卡；手动停止与改单不受影响。
-- `task_todo` 返回最新待办/日程清单 `todos`（含 id），随时可调用，不产生状态迁移。
+- 专项工具及其模型可见的使用说明只对 Lead 派发的当前受管轮次开放。
+- Core 请求处于待答时，Host 投影 `input_required`。
+- Task 终态落盘时关闭该代次的 Core 交互，避免 RC1 同一工具批次的后续调用留下待答。领域提交成功后结束本轮，同一轮次的同一终态报告可幂等重试。
+- `task_todo` 由 Worker 配置启用，返回最新 `todos`，无任务状态迁移。
 - `reasonCode`：`permission_denied / configuration / dependency / network / resource / runtime`。
 
 ## 7. 状态映射与展示
@@ -284,11 +264,8 @@ App 渲染建议：列表 + 勾（completed）/ 转（in_progress）/ 空（pend
 ## 11. 同步与兼容性注意
 
 - snapshot 使用当前严格 schema；不做旧版本记录迁移。
-- **0.3.24 后待发布的多媒体提问字段升级（破坏性）**：
-  - `QuestionItem.media?: MediaItem[]`、`options[].preview?: MediaItem` 新增；`MediaItem` 的 `kind/source/caption?/poster?` 与安全边界见 §4。媒体为可选字段，纯文本提问不必提供。
-  - `QuestionItem.id` 和 `options[].id` 由 Host 补齐；新作答的 `Task.answers[].selected`、`answerTaskQuestions.answers[].selected` 及 `answerDirectQuestion.answers[].selected` 均传选项 **ID**，不传 label。历史已落库答案中的 label 保留原值；读取历史 Task 时要兼容 ID/label 两种值，不可把历史 label 误认为新选项 ID。
-  - 新增 `questionRequests`、`answerDirectQuestion` RPC 及受控媒体 GET 路由（§1.2）；Lead 会话增强提问不会生成 Task，也不会出现在 snapshot。Worker `task_input_required` 仍阻塞至用户回答，作答入口从原生文字卡升级为会话与看板共用弹窗。
-  - 下游迁移：展示前按新增的 `media/preview` 判别资源，作答时始终发送规范化 `option.id`；读取旧记录答案时仅用于留痕展示，不拿历史 label 重新提交。URL/HTML 预览尚未支持，不应向接口发送。
+- **v0.3.25-alpha.1** 接入 Interaction Core。`answerTaskQuestions`、`questionRequests`、`answerDirectQuestion` 和旧媒体路由退役。Task 使用 `pendingRequests` 和 `uiRef`。旧答案中的标签继续按原样回看。
+
 - **v0.3.23 → v0.3.24**：Worker 的 `task_schedule` 更名 `task_todo`，无旧工具别名；其返回清单叫 `todos`。snapshot、存储表和看板 RPC 继续叫 `schedules`，下游无需调整字段名。
 - **v0.3.18 → v0.3.19（破坏性）**：
   - `task.report` / `task.fail` 包裹层删除：`report.result / report.artifacts / report.card` → `task.result / task.artifacts / task.card`；`fail.error / fail.reasonCode` → `task.error / task.reasonCode`。

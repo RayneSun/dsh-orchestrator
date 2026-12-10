@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { executionModeIds, type ExecutionMode } from './modes.ts'
+import { readWorkerBinding, workerTypePattern } from './workers/catalog.ts'
 import { normalizeTimePoint, resolveScheduleTimes } from './schedule-time.ts'
 export { normalizeTimePoint, normalizeDateOnly, isDateOnly, resolveScheduleTimes, scheduleConsistencyError } from './schedule-time.ts'
 
@@ -169,7 +169,7 @@ export const deliverySchema = z.discriminatedUnion('state', [
   }).strict(),
 ])
 
-/** 问题主体与选项共用媒体资源；URL/HTML 留待安全渲染实现后开放。 */
+/** 旧版问题和选项的工作区媒体格式，供历史记录读取。 */
 export const questionMediaSchema = z.object({
   kind: z.enum(['image', 'audio', 'video', 'file']),
   source: relativePathSchema,
@@ -177,7 +177,7 @@ export const questionMediaSchema = z.object({
   poster: relativePathSchema.optional(),
 }).strict()
 
-/** 模型无需提供 ID；Host 为选项分配稳定 ID。 */
+/** 旧版问题选项。缺失的 ID 在读取历史记录时补齐。 */
 const questionOptionSchema = z.object({
   id: trimmed.max(40).optional(),
   label: trimmed.max(100),
@@ -185,7 +185,7 @@ const questionOptionSchema = z.object({
   preview: questionMediaSchema.optional(),
 }).strict()
 
-/** input_required 的结构化问题（Worker 上报输入）：id 可省略，Host 自动补 q1/q2/… 并在返回值回显。 */
+/** 旧版 Worker 问题格式。存储读取会补齐缺失的题目和选项 ID。 */
 export const questionItemInputSchema = z.object({
   id: trimmed.max(40).optional(),
   question: trimmed.max(2_000),
@@ -202,7 +202,7 @@ const questionItemObjectSchema = questionItemInputSchema.required({ id: true }).
 })
 export type QuestionItem = z.infer<typeof questionItemObjectSchema>
 
-// 旧记录的问题/选项没有 ID；读盘时补齐，与新请求的 Host 分配规则一致。
+// 早期记录的问题和选项可以省略 ID，读取时按原顺序补齐。
 const storedQuestionsSchema = z.preprocess(value => Array.isArray(value) ? value.map((question, index) => {
   if (!question || typeof question !== 'object') return question
   const item = question as Record<string, unknown>
@@ -217,7 +217,7 @@ const storedQuestionsSchema = z.preprocess(value => Array.isArray(value) ? value
   }
 }) : value, z.array(questionItemObjectSchema).max(10))
 
-/** 看板与会话弹窗共用的作答项。 */
+/** 旧版任务的只读作答记录。 */
 export const questionAnswerSchema = z.object({
   id: trimmed,
   selected: z.array(trimmed.max(100)).max(10).default([]),
@@ -230,8 +230,9 @@ const baseConversationSchema = z.object({
   childSessionId: trimmed,
   parentSessionId: trimmed,
   title: trimmed,
-  // 保留未知值供恢复阶段诊断；旧记录缺字段视为 general。
-  mode: trimmed.default('general'),
+  type: trimmed.optional(),
+  preset: trimmed.optional(),
+  mode: trimmed.optional(), // domain v3 历史字段
   workspaceName: z.string().trim().min(1).max(100).optional(),
   workspaceDir: z.string().trim().min(1).optional(),
   outline: outlineSchema,
@@ -243,15 +244,11 @@ const baseConversationSchema = z.object({
   updatedAt: z.string(),
 }).strict()
 
-/** card 校验：JSON object、序列化 ≤16KB、禁三反引号（防围栏嵌套）。 */
-export function cardValidationError(card: unknown): string | undefined {
-  if (card === null || typeof card !== 'object' || Array.isArray(card)) return `card: expected object, received ${Array.isArray(card) ? 'array' : typeof card}`
-  const json = JSON.stringify(card)
-  const bytes = new TextEncoder().encode(json).byteLength
-  if (bytes > 16384) return `card: serialized size ${bytes} bytes exceeds 16384`
-  if (json.includes('\`\`\`')) return 'card: content contains fence marker (\`\`\`)'
-  return undefined
-}
+const uiRefSchema = z.templateLiteral(['ui_', z.string()]).refine(
+  value => /^ui_[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value),
+  'uiRef must be a valid Core reference',
+)
+export type UiRef = z.infer<typeof uiRefSchema>
 
 const baseTaskSchema = z.object({
   id: trimmed,
@@ -265,14 +262,23 @@ const baseTaskSchema = z.object({
   /** 极简状态标题（最多 8 个字，手机端/折叠态展示），progressNote 的压缩版。长度只在 task_* 输入边界限制，存储层不加约束。 */
   header: z.string().optional(),
   progressNote: z.string().optional(),
-  /** input_required 的结构化问题（id 已由 Host 补齐）。 */
+  /** 旧版任务的只读问题。 */
   questions: storedQuestionsSchema.optional(),
-  /** 看板与会话弹窗的作答留痕。 */
+  questionRequestId: trimmed.optional(), // 旧版请求标识，仅兼容历史记录
+  pendingRequests: z.array(z.object({ requestId: trimmed, title: z.string() }).strict()).optional(),
+  /** 旧版任务的只读作答留痕。 */
   answers: z.array(questionAnswerSchema).max(10).optional(),
-  /** completed 终态：result 是无路径的简短结论，card 放结构化明细，artifacts 提供关键文件入口，三者不重复。 */
+  /** completed 终态的简短结论。结构化明细和制品见 uiRef 与 artifacts。 */
   result: z.string().optional(),
+  /** 仅 Host 持久化。从同一次提交恢复 Conversation 与 outbox。 */
+  settlement: z.object({
+    executionId: trimmed,
+    fingerprint: trimmed,
+    conversationRevision: z.number().int().nonnegative(),
+  }).strict().optional(),
   artifacts: z.array(relativePathSchema).optional(),
-  card: z.record(z.string(), z.unknown()).optional(),
+  card: z.record(z.string(), z.unknown()).optional(), // 历史只读卡片
+  uiRef: uiRefSchema.optional(),
   /** 本轮最后一次推理实际传入的模型，以及上游响应返回的路由后模型。 */
   requestedModel: z.string().optional(),
   responseModel: z.string().optional(),
@@ -296,26 +302,31 @@ const baseTaskSchema = z.object({
   endedAt: z.string().optional(),
 }).strict()
 
-// v0.3.19 起使用全新的拍平协议，不兼容旧记录，也不静默丢弃历史字段。
-export const conversationSchema = baseConversationSchema
+// domain v3 内统一历史 Worker 绑定，保留未知类型用于诊断。
+function normalizeConversation<T extends { type?: string; mode?: string; preset?: string }>(record: T) {
+  const { mode: _legacy, ...fields } = record
+  return { ...fields, ...readWorkerBinding(record) }
+}
+
+export const conversationSchema = baseConversationSchema.transform(normalizeConversation)
 export const taskSchema = baseTaskSchema
 
 export type Outline = z.infer<typeof outlineSchema>
-export type ConversationRecord = z.infer<typeof baseConversationSchema>
+export type ConversationRecord = z.infer<typeof conversationSchema>
 export type TaskRecord = z.infer<typeof baseTaskSchema>
 export type TaskStatus = TaskRecord['status']
 export type BlockReasonCode = (typeof blockReasonCodes)[number]
 
-const snapshotTaskSchema = taskSchema.extend({
+const snapshotTaskSchema = taskSchema.omit({ settlement: true, questionRequestId: true }).extend({
   /** 由关联 scheduleIds 与原生活动定时任务实时推导，不落库；无活动关联明确返回 false。 */
   hasActiveSchedule: z.boolean().default(false),
 })
 
 export const snapshotResultSchema = z.object({
-  conversations: z.array(conversationSchema.extend({
+  conversations: z.array(baseConversationSchema.extend({
     /** 由宿主定时任务推导，不落库；任一活动 schedule 为 true，否则明确返回 false。 */
     hasActiveSchedule: z.boolean().default(false),
-  })),
+  }).transform(normalizeConversation)),
   tasks: z.array(snapshotTaskSchema),
   schedules: z.array(scheduleObjectSchema.extend({ conversationTitle: z.string() })),
 }).strict()
@@ -341,14 +352,15 @@ export function createConversation(input: {
   childSessionId: string
   parentSessionId: string
   title: string
-  mode?: ExecutionMode
+  type?: string
+  preset?: string
   workspaceName?: string
   workspaceDir?: string
 }): ConversationRecord {
   const ts = timestamp()
   return {
     ...input,
-    mode: input.mode ?? 'general',
+    ...readWorkerBinding(input),
     outline: emptyOutline(),
     activeTaskId: null,
     lastTaskId: null,
@@ -399,7 +411,7 @@ export const workspaceNameSchema = z.string().trim()
 
 export const dispatchInputSchema = z.object({
   subject: z.string().trim().min(1).max(200),
-  mode: z.enum(executionModeIds).optional(),
+  type: z.string().regex(workerTypePattern).optional(),
   workspaceName: workspaceNameSchema.optional(),
   prompt: z.string().trim().min(1).max(100_000),
   conversationId: z.string().trim().min(1).optional(),
@@ -412,12 +424,10 @@ export const dispatchInputSchema = z.object({
   }
 })
 
-/** task_* 公共字段：header/progressNote（长度只在输入边界限制）与定时来源 scheduleId。 */
+/** task_* 公共字段：header/progressNote（长度只在输入边界限制）。 */
 const taskCommonFields = {
   header: trimmed.max(8).optional(),
   progressNote: trimmed.max(500).optional(),
-  /** 批量定时消息中用于指定本次上报归属；单条定时消息可由 Host 自动补全。 */
-  scheduleId: trimmed.optional(),
 }
 
 export const taskRunningInputSchema = z.object({
@@ -429,7 +439,7 @@ export const taskCompletedInputSchema = z.object({
   ...taskCommonFields,
   result: trimmed.max(50_000),
   artifacts: z.array(relativePathSchema).max(20).optional(),
-  card: z.record(z.string(), z.unknown()).optional(),
+  uiRef: uiRefSchema.optional(),
 }).strict()
 export type TaskCompletedInput = z.infer<typeof taskCompletedInputSchema>
 
@@ -440,12 +450,6 @@ export const taskFailedInputSchema = z.object({
 }).strict()
 export type TaskFailedInput = z.infer<typeof taskFailedInputSchema>
 
-export const taskInputRequiredInputSchema = z.object({
-  ...taskCommonFields,
-  questions: z.array(questionItemInputSchema).min(1).max(10),
-}).strict()
-export type TaskInputRequiredInput = z.infer<typeof taskInputRequiredInputSchema>
-
 export const taskTodoInputSchema = z.object({
   create: z.array(scheduleCreateSchema).max(50).optional(),
   update: z.array(scheduleUpdateSchema).max(50).optional(),
@@ -455,10 +459,9 @@ export const taskTodoInputSchema = z.object({
 )
 export type TaskTodoInput = z.infer<typeof taskTodoInputSchema>
 
-/** 四个状态上报工具的 schema 查找表（service 按工具名取用）。 */
+/** 三个状态上报工具的 schema 查找表（service 按工具名取用）。 */
 export const taskReportInputSchemas = {
   running: taskRunningInputSchema,
-  input_required: taskInputRequiredInputSchema,
   completed: taskCompletedInputSchema,
   failed: taskFailedInputSchema,
 } as const

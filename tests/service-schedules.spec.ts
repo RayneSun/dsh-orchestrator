@@ -1,6 +1,7 @@
+import { workerExecutionFixture } from './helpers/worker-execution.ts'
+import { WorkerCatalog } from '../src/workers/catalog.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { OrchestratorService } from '../src/service.ts'
-import { PendingAnswers } from '../src/pending-answers.ts'
 import { createConversation, createTask, type ConversationRecord, type TaskRecord } from '../src/types.ts'
 
 function scheduledMessage(scheduleIds: string[]) {
@@ -51,16 +52,13 @@ function harness(initialTasks: TaskRecord[] = [doneTask('task-a', ['schedule-a']
       get: (name: string) => name === 'schedule' ? { list: scheduleList } : undefined,
       logger: { warn: vi.fn(), info: vi.fn() },
     },
-    latestModels: new Map(), scheduledTurns: new Map(), activeScheduleIds: new Map(), pendingScheduleCalls: new Map(),
+    workerCatalog: new WorkerCatalog(), activeScheduleIds: new Map(), pendingScheduleCalls: new Map(),
     todoTimers: new Map(), pendingTodoSteps: new Map(),
-    pendingAnswers: new PendingAnswers(), revisionTurnEnds: new Map(),
     emitChanged: vi.fn(), deliverPendingTask: vi.fn(), queueScheduleMarkSync: vi.fn(),
   })
-  const call = (method: string, ...args: unknown[]) => service[method](...args)
-  const fire = async (scheduleIds: string[]) => {
-    await call('onWorkerSessionEvent', 'worker', { type: 'user/message', data: scheduledMessage(scheduleIds) })
-  }
-  return { service, call, fire, conversation, conversations, tasks, scheduleList }
+  const execution = workerExecutionFixture(service)
+  const fire = (scheduleIds: string[]) => execution.schedule(scheduledMessage(scheduleIds))
+  return { service, ...execution, fire, conversation, conversations, tasks, scheduleList }
 }
 
 describe('schedule_create 与 Task 持久关联', () => {
@@ -68,24 +66,26 @@ describe('schedule_create 与 Task 持久关联', () => {
     const task = { ...doneTask('task-a'), status: 'running' as const, delivery: undefined }
     const fixture = harness([task])
     fixture.conversations.set('conversation', { ...fixture.conversation, state: 'running', activeTaskId: task.id })
+    fixture.dispatch(task.id)
     for (const [callId, scheduleId] of [['call-a', 'schedule-a'], ['call-b', 'schedule-b'], ['call-c', 'schedule-b']] as const) {
       fixture.call('onWorkerSessionEvent', 'worker', { type: 'tool/call', data: { name: 'schedule_create', callId } })
       await fixture.call('bindScheduleCreateResult', createResult(callId, scheduleId))
     }
     expect(fixture.tasks.get(task.id)?.scheduleIds).toEqual(['schedule-a', 'schedule-b'])
-    expect(fixture.service.pendingScheduleCalls.size).toBe(0)
+    expect(fixture.service.pendingScheduleCalls.get('worker')?.size ?? 0).toBe(0)
   })
 
   it('创建失败不关联，turn/end 清理未返回的调用', async () => {
     const task = { ...doneTask('task-a', ['schedule-a']), status: 'running' as const }
     const fixture = harness([task])
     fixture.conversations.set('conversation', { ...fixture.conversation, state: 'running', activeTaskId: task.id })
+    fixture.dispatch(task.id)
     fixture.call('onWorkerSessionEvent', 'worker', { type: 'tool/call', data: { name: 'schedule_create', callId: 'failed' } })
     await fixture.call('bindScheduleCreateResult', createResult('failed', undefined, true))
     fixture.call('onWorkerSessionEvent', 'worker', { type: 'tool/call', data: { name: 'schedule_create', callId: 'orphan' } })
-    fixture.call('onWorkerSessionEvent', 'worker', { type: 'turn/end', data: {} })
+    await fixture.end()
     expect(fixture.tasks.get(task.id)?.scheduleIds).toEqual(['schedule-a'])
-    expect(fixture.service.pendingScheduleCalls.size).toBe(0)
+    expect(fixture.service.pendingScheduleCalls.get('worker')?.size ?? 0).toBe(0)
   })
 
   it('定时轮次无活动 Task 时，新 schedule 关联回本轮唯一来源 Task', async () => {
@@ -115,211 +115,31 @@ describe('schedule_create 与 Task 持久关联', () => {
   })
 })
 
-describe('定时完成按 scheduleId 覆盖原 Task', () => {
-  it('定时轮次支持 running 后再 completed，仍覆盖同一个 Task', async () => {
-    const fixture = harness([doneTask('task-a', ['schedule-a']), doneTask('task-b', ['schedule-b'])])
-    await fixture.fire(['schedule-a'])
-    await fixture.call('reportFromWorker', 'running', { progressNote: 'A 本轮执行中' }, 'worker')
-    expect(fixture.tasks.size).toBe(2)
-    expect(fixture.tasks.get('task-a')).toMatchObject({
-      status: 'running', result: undefined, progressNote: 'A 本轮执行中', lastScheduleId: 'schedule-a',
-    })
-    expect(fixture.tasks.get('task-b')?.result).toBe('task-b 旧结果')
-    expect(fixture.conversations.get('conversation')).toMatchObject({ state: 'running', activeTaskId: 'task-a' })
-
-    await fixture.call('reportFromWorker', 'completed', { result: 'A 本轮完成' }, 'worker')
-    expect(fixture.tasks.size).toBe(2)
-    expect(fixture.tasks.get('task-a')).toMatchObject({ status: 'completed', result: 'A 本轮完成' })
-    expect(fixture.conversations.get('conversation')).toMatchObject({ state: 'idle', activeTaskId: null })
-  })
-
-  it('定时轮次支持 failed，并复用原 Task 投递失败', async () => {
-    const fixture = harness()
-    await fixture.fire(['schedule-a'])
-    await fixture.call('reportFromWorker', 'failed', { error: '本轮失败', reasonCode: 'network' }, 'worker')
-    expect(fixture.tasks.size).toBe(1)
-    expect(fixture.tasks.get('task-a')).toMatchObject({
-      status: 'failed', error: '本轮失败', reasonCode: 'network', result: undefined, lastScheduleId: 'schedule-a',
-    })
-    expect(fixture.service.deliverPendingTask).toHaveBeenCalledWith('task-a')
-  })
-
-  it('未关联 schedule 可先 running 创建 ad-hoc，再 completed 同一 Task', async () => {
-    const fixture = harness([])
-    await fixture.fire(['schedule-new'])
-    await fixture.call('reportFromWorker', 'running', { progressNote: '首次执行中' }, 'worker')
-    expect(fixture.tasks.size).toBe(1)
-    const task = [...fixture.tasks.values()][0]
-    expect(task).toMatchObject({ status: 'running', scheduleIds: ['schedule-new'] })
-    await fixture.call('reportFromWorker', 'completed', { result: '首次完成' }, 'worker')
-    expect(fixture.tasks.size).toBe(1)
-    expect(fixture.tasks.get(task.id)).toMatchObject({ status: 'completed', result: '首次完成' })
-  })
-
-  it('定时 input_required 支持作答后继续完成', async () => {
-    const fixture = harness()
-    await fixture.fire(['schedule-a'])
-    const waiting = fixture.call('reportFromWorker', 'input_required', {
-      questions: [{ question: '本轮继续吗？', options: [{ label: '继续' }] }],
-    }, 'worker')
-    await vi.waitFor(() => expect(fixture.tasks.get('task-a')?.status).toBe('input_required'))
-    expect(fixture.conversations.get('conversation')).toMatchObject({ state: 'input_required', activeTaskId: 'task-a' })
-    expect(await fixture.service.answerTaskQuestions({
-      childSessionId: 'worker', taskId: 'task-a', answers: [{ id: 'q1', selected: ['o1'] }],
-    })).toEqual({ ok: true, taskId: 'task-a' })
-    expect(await waiting).toMatchObject({ status: 'input_required_answered' })
-    expect(fixture.tasks.get('task-a')).toMatchObject({ status: 'running' })
-    await fixture.call('reportFromWorker', 'completed', { result: '作答后完成' }, 'worker')
-    expect(fixture.tasks.get('task-a')).toMatchObject({ status: 'completed', result: '作答后完成' })
-  })
-
-  it('定时来源不是 activeTask 时，todo 进度仍写入来源 Task', async () => {
-    const active = { ...doneTask('task-b', ['schedule-b']), status: 'running' as const, delivery: undefined }
+describe('原生日程轮次', () => {
+  it.each([[['schedule-a']], [['schedule-a', 'schedule-b']]])('结算工具拒绝独立定时轮次 (%s)', async source => {
+    const active = { ...doneTask('task-b', ['schedule-b']), status: 'running' as const }
     const fixture = harness([doneTask('task-a', ['schedule-a']), active])
-    fixture.conversations.set('conversation', {
-      ...fixture.conversation, state: 'running', activeTaskId: active.id, lastTaskId: active.id,
-    })
-    await fixture.fire(['schedule-a'])
-    await fixture.call('reportFromWorker', 'running', { progressNote: 'A 执行中' }, 'worker')
-    fixture.call('onWorkerSessionEvent', 'worker', {
-      type: 'todo/write', data: { todos: [{ content: 'A 的步骤', status: 'in_progress' }] },
-    })
-    await fixture.call('flushTodoProgress', 'worker')
-    expect(fixture.tasks.get('task-a')?.progressSteps).toEqual([{ content: 'A 的步骤', status: 'in_progress' }])
-    expect(fixture.tasks.get('task-b')?.progressSteps).toEqual([])
-  })
-
-  it('另一个 activeTask 并存时，定时问题按 taskId 作答且不抢占 activeTask', async () => {
-    const active = { ...doneTask('task-b', ['schedule-b']), status: 'running' as const, delivery: undefined }
-    const fixture = harness([doneTask('task-a', ['schedule-a']), active])
-    fixture.conversations.set('conversation', {
-      ...fixture.conversation, state: 'running', activeTaskId: active.id, lastTaskId: active.id,
-    })
-    await fixture.fire(['schedule-a'])
-    const waiting = fixture.call('reportFromWorker', 'input_required', {
-      questions: [{ question: '定时问题', options: [{ label: '确认' }] }],
-    }, 'worker')
-    await vi.waitFor(() => expect(fixture.tasks.get('task-a')?.status).toBe('input_required'))
-    expect(await fixture.service.answerTaskQuestions({
-      childSessionId: 'worker', taskId: 'task-a', answers: [{ id: 'q1', selected: ['o1'] }],
-    })).toEqual({ ok: true, taskId: 'task-a' })
-    expect(await waiting).toMatchObject({ status: 'input_required_answered' })
-    expect(fixture.tasks.get('task-a')?.status).toBe('running')
-    expect(fixture.tasks.get('task-b')?.status).toBe('running')
-    expect(fixture.conversations.get('conversation')).toMatchObject({ state: 'running', activeTaskId: 'task-b', lastTaskId: 'task-b' })
-  })
-
-  it('同一会话两个定时任务分别触发，只更新各自 Task 且不新增任务', async () => {
-    const fixture = harness([doneTask('task-a', ['schedule-a']), doneTask('task-b', ['schedule-b'])])
-    await fixture.fire(['schedule-a'])
-    await fixture.call('reportFromWorker', 'completed', { result: 'A 新结果' }, 'worker')
-    expect(fixture.tasks.size).toBe(2)
-    expect(fixture.tasks.get('task-a')).toMatchObject({ result: 'A 新结果', lastScheduleId: 'schedule-a' })
-    expect(fixture.tasks.get('task-b')?.result).toBe('task-b 旧结果')
-
-    await fixture.fire(['schedule-b'])
-    await fixture.call('reportFromWorker', 'completed', { result: 'B 新结果' }, 'worker')
-    expect(fixture.tasks.size).toBe(2)
-    expect(fixture.tasks.get('task-a')?.result).toBe('A 新结果')
-    expect(fixture.tasks.get('task-b')).toMatchObject({ result: 'B 新结果', lastScheduleId: 'schedule-b' })
-  })
-
-  it('一个 Task 的多个 schedule 都回写同一 Task，并记录最近来源', async () => {
-    const fixture = harness([doneTask('task-a', ['schedule-a', 'schedule-b'])])
-    await fixture.fire(['schedule-b'])
-    await fixture.call('reportFromWorker', 'completed', { result: '第二次执行' }, 'worker')
-    expect(fixture.tasks.size).toBe(1)
-    expect(fixture.tasks.get('task-a')).toMatchObject({ result: '第二次执行', lastScheduleId: 'schedule-b', scheduleIds: ['schedule-a', 'schedule-b'] })
-  })
-
-  it('未关联 schedule 首次创建 ad-hoc，后续触发覆盖同一 Task', async () => {
-    const fixture = harness([])
-    await fixture.fire(['schedule-new'])
-    await fixture.call('reportFromWorker', 'completed', { result: '第一次' }, 'worker')
-    expect(fixture.tasks.size).toBe(1)
-    const task = [...fixture.tasks.values()][0]
-    expect(task.scheduleIds).toEqual(['schedule-new'])
-    await fixture.fire(['schedule-new'])
-    await fixture.call('reportFromWorker', 'completed', { result: '第二次' }, 'worker')
-    expect(fixture.tasks.size).toBe(1)
-    expect(fixture.tasks.get(task.id)?.result).toBe('第二次')
-  })
-
-  it('批量消息必须显式传当前消息内的 scheduleId', async () => {
-    const fixture = harness([doneTask('task-a', ['schedule-a']), doneTask('task-b', ['schedule-b'])])
-    await fixture.fire(['schedule-a', 'schedule-b'])
-    await expect(fixture.call('reportFromWorker', 'completed', { result: '缺少来源' }, 'worker'))
-      .rejects.toThrow('scheduleId is required')
-    await expect(fixture.call('reportFromWorker', 'completed', { result: '错误来源', scheduleId: 'schedule-c' }, 'worker'))
-      .rejects.toThrow('not present')
-    await fixture.call('reportFromWorker', 'completed', { result: 'B 批量结果', scheduleId: 'schedule-b' }, 'worker')
-    expect(fixture.tasks.get('task-a')?.result).toBe('task-a 旧结果')
-    expect(fixture.tasks.get('task-b')?.result).toBe('B 批量结果')
-  })
-
-  it('更新定时 Task 不错误结算同会话另一个活动 Task', async () => {
-    const active = { ...doneTask('task-b', ['schedule-b']), status: 'running' as const, delivery: undefined }
-    const fixture = harness([doneTask('task-a', ['schedule-a']), active])
-    fixture.conversations.set('conversation', { ...fixture.conversation, state: 'running', activeTaskId: active.id, lastTaskId: active.id })
-    await fixture.fire(['schedule-a'])
-    await fixture.call('reportFromWorker', 'completed', { result: 'A 新结果' }, 'worker')
-    expect(fixture.tasks.get('task-a')?.result).toBe('A 新结果')
-    expect(fixture.tasks.get('task-b')?.status).toBe('running')
-    expect(fixture.conversations.get('conversation')).toMatchObject({ state: 'running', activeTaskId: 'task-b', lastTaskId: 'task-b' })
-  })
-
-  it('畸形定时消息不得回退成普通完成并误结算 activeTask', async () => {
-    const active = { ...doneTask('task-b', ['schedule-b']), status: 'running' as const, delivery: undefined }
-    const fixture = harness([active])
     fixture.conversations.set('conversation', { ...fixture.conversation, state: 'running', activeTaskId: active.id })
-    fixture.call('onWorkerSessionEvent', 'worker', { type: 'user/message', data: {
-      source: { kind: 'schedule' }, content: [{ type: 'text', text: '[SCHEDULE REMINDER]\nschedule_id_json: 畸形' }],
-    } })
-    await expect(fixture.call('reportFromWorker', 'completed', { result: '错误归属' }, 'worker'))
-      .rejects.toThrow('scheduleId is required')
+    fixture.fire(source)
+    await expect(fixture.call('reportFromWorker', 'completed', { result: '错误归属' }, 'worker')).rejects.toThrow('失效')
+    await expect(fixture.call('todoFromWorker', { create: [{ title: '不允许' }] }, 'worker')).rejects.toThrow('失效')
+    await fixture.end()
+    expect(fixture.tasks.get('task-a')?.result).toBe('task-a 旧结果')
     expect(fixture.tasks.get(active.id)?.status).toBe('running')
     expect(fixture.conversations.get('conversation')?.activeTaskId).toBe(active.id)
+    expect(fixture.service.deliverPendingTask).not.toHaveBeenCalled()
   })
 
-  it('批量轮次结束优先清理唯一的阻塞提问，不影响其他运行任务', async () => {
+  it('批量定时来源归属多个任务时，不猜测新建日程的关联', async () => {
     const fixture = harness([doneTask('task-a', ['schedule-a']), doneTask('task-b', ['schedule-b'])])
-    await fixture.fire(['schedule-a', 'schedule-b'])
-    await fixture.call('reportFromWorker', 'running', { scheduleId: 'schedule-a', progressNote: 'A 执行中' }, 'worker')
-    const waiting = fixture.call('reportFromWorker', 'input_required', {
-      scheduleId: 'schedule-b', questions: [{ question: 'B 继续吗？' }],
-    }, 'worker')
-    const rejected = expect(waiting).rejects.toThrow('轮次已结束')
-    await vi.waitFor(() => expect(fixture.tasks.get('task-b')?.status).toBe('input_required'))
-    await fixture.call('onWorkerTurnEnd', 'worker', undefined)
-    await rejected
-    expect(fixture.tasks.get('task-a')?.status).toBe('running')
-    expect(fixture.tasks.get('task-b')?.status).toBe('failed')
+    fixture.fire(['schedule-a', 'schedule-b'])
+    fixture.event('tool/call', { name: 'schedule_create', callId: 'call' })
+    await fixture.call('bindScheduleCreateResult', createResult('call', 'new'))
+    expect(fixture.tasks.get('task-a')?.scheduleIds).toEqual(['schedule-a'])
+    expect(fixture.tasks.get('task-b')?.scheduleIds).toEqual(['schedule-b'])
   })
 
-  it('其他 Task 的活动 schedule 不阻止当前 Task 在 turn/end 失败结算', async () => {
-    const active = { ...doneTask('task-b', ['schedule-b']), status: 'running' as const, delivery: undefined }
-    const fixture = harness([active])
-    fixture.conversations.set('conversation', { ...fixture.conversation, state: 'running', activeTaskId: active.id })
-    fixture.scheduleList.mockResolvedValue([{ id: 'schedule-a' }])
-    await fixture.call('onWorkerTurnEnd', 'worker', undefined)
-    expect(fixture.tasks.get(active.id)?.status).toBe('failed')
-  })
-
-  it('定时 A 已完成后的 turn/end 不误判同会话 activeTask B', async () => {
-    const active = { ...doneTask('task-b', ['schedule-b']), status: 'running' as const, delivery: undefined }
-    const fixture = harness([doneTask('task-a', ['schedule-a']), active])
-    fixture.conversations.set('conversation', {
-      ...fixture.conversation, state: 'running', activeTaskId: active.id, lastTaskId: active.id,
-    })
-    await fixture.fire(['schedule-a'])
-    await fixture.call('reportFromWorker', 'completed', { result: 'A 已完成' }, 'worker')
-    await fixture.call('onWorkerTurnEnd', 'worker', undefined)
-    expect(fixture.tasks.get('task-a')).toMatchObject({ status: 'completed', result: 'A 已完成' })
-    expect(fixture.tasks.get('task-b')?.status).toBe('running')
-    expect(fixture.conversations.get('conversation')).toMatchObject({ state: 'running', activeTaskId: 'task-b' })
-  })
-
-  it('重启恢复同时中断 activeTask 与非 active 的定时提问 Task', async () => {
+  it('重启恢复同时中断当前任务和存量非当前定时待答任务', async () => {
     const waiting = { ...doneTask('task-a', ['schedule-a']), status: 'input_required' as const, delivery: undefined }
     const active = { ...doneTask('task-b', ['schedule-b']), status: 'running' as const, delivery: undefined }
     const fixture = harness([waiting, active])
@@ -366,21 +186,61 @@ describe('定时结果覆盖期间的 outbox 并发', () => {
       schedules: new Map(),
     }
     const service = Object.create(OrchestratorService.prototype)
-    const followup = vi.fn()
+    const followup = vi.fn<(message: { id: string }) => void>()
     const flush = vi.fn(async () => true)
+    const session = {}
     Object.assign(service, {
-      chain: Promise.resolve(), delivering: new Map(), deliveryRerun: new Set(),
+      chain: Promise.resolve(), delivering: new Map(), deliveryRerun: new Set(), acceptedDeliveries: new Map(),
       domain: { table: (name: keyof typeof tables) => ({
         entries: () => tables[name].entries(),
         get: (id: string) => tables[name].get(id),
         put: async (id: string, value: never) => { tables[name].set(id, value) },
       }) },
       hostCtx: { sessions: { flush }, logger: { warn: vi.fn(), info: vi.fn() } },
-      withAgent: async (_id: string, operation: (agent: unknown) => Promise<unknown>) => operation({ followup }),
+      withAgent: async (_id: string, operation: (agent: unknown) => Promise<unknown>) => operation({ followup, session }),
       emitChanged: vi.fn(),
     })
     return { service, task, tasks: tables.tasks, followup, flush, call: (method: string, ...args: unknown[]) => service[method](...args) }
   }
+
+  it('Lead 已接收但首次 flush 未确认时，重试确认同一条消息', async () => {
+    const f = deliveryHarness()
+    f.flush.mockResolvedValueOnce(false)
+    await f.call('deliverPendingTask', f.task.id)
+    expect(f.tasks.get(f.task.id)?.delivery).toMatchObject({ state: 'pending', attempts: 1 })
+    await f.call('deliverPendingTask', f.task.id)
+    expect(f.followup).toHaveBeenCalledTimes(1)
+    expect(f.flush).toHaveBeenCalledTimes(2)
+    expect(f.tasks.get(f.task.id)?.delivery).toMatchObject({ state: 'delivered', messageId: f.followup.mock.calls[0][0].id })
+  })
+
+  it('首条消息已 flush 而编排回写失败时，重试只补回执', async () => {
+    const f = deliveryHarness()
+    const patchDelivery = f.service.patchDelivery.bind(f.service)
+    f.service.patchDelivery = vi.fn().mockRejectedValueOnce(new Error('delivery write failed')).mockImplementation(patchDelivery)
+    await f.call('deliverPendingTask', f.task.id)
+    expect(f.tasks.get(f.task.id)?.delivery).toMatchObject({ state: 'pending', attempts: 1 })
+    f.service.withAgent = vi.fn().mockRejectedValue(new Error('Lead is offline'))
+    await f.call('deliverPendingTask', f.task.id)
+    expect(f.service.withAgent).not.toHaveBeenCalled()
+    expect(f.followup).toHaveBeenCalledTimes(1)
+    expect(f.flush).toHaveBeenCalledTimes(1)
+    expect(f.tasks.get(f.task.id)?.delivery).toMatchObject({ state: 'delivered', messageId: f.followup.mock.calls[0][0].id })
+  })
+
+  it('未确认投递的 Lead Session 被替换后，仍可投递到恢复的会话', async () => {
+    const f = deliveryHarness()
+    f.flush.mockResolvedValueOnce(false)
+    await f.call('deliverPendingTask', f.task.id)
+    const recoveredSession = {}
+    f.service.withAgent = async (_id: string, operation: (agent: unknown) => Promise<unknown>) => operation({
+      followup: f.followup, session: recoveredSession,
+    })
+    await f.call('deliverPendingTask', f.task.id)
+    expect(f.followup).toHaveBeenCalledTimes(2)
+    expect(f.flush).toHaveBeenLastCalledWith(recoveredSession)
+    expect(f.tasks.get(f.task.id)?.delivery).toMatchObject({ state: 'delivered', messageId: f.followup.mock.calls[1][0].id })
+  })
 
   it('旧 revision 的成功回写不吞掉新 pending，并继续投递最新结果', async () => {
     const fixture = deliveryHarness()
@@ -396,8 +256,8 @@ describe('定时结果覆盖期间的 outbox 并发', () => {
     await fixture.call('deliverPendingTask', fixture.task.id)
     release(true)
     await first
-    await vi.waitFor(() => expect(fixture.followup).toHaveBeenCalledTimes(2))
-    expect(fixture.tasks.get(fixture.task.id)).toMatchObject({ result: '新结果', delivery: { state: 'delivered' } })
+    await vi.waitFor(() => expect(fixture.tasks.get(fixture.task.id)).toMatchObject({ result: '新结果', delivery: { state: 'delivered' } }))
+    expect(fixture.followup).toHaveBeenCalledTimes(2)
   })
 
   it('旧 revision 的失败回写也不增加新结果的 attempts', async () => {
@@ -414,8 +274,8 @@ describe('定时结果覆盖期间的 outbox 并发', () => {
     await fixture.call('deliverPendingTask', fixture.task.id)
     rejectFlush(new Error('旧投递失败'))
     await first
-    await vi.waitFor(() => expect(fixture.followup).toHaveBeenCalledTimes(2))
-    expect(fixture.tasks.get(fixture.task.id)).toMatchObject({ result: '新结果', delivery: { state: 'delivered' } })
+    await vi.waitFor(() => expect(fixture.tasks.get(fixture.task.id)).toMatchObject({ result: '新结果', delivery: { state: 'delivered' } }))
+    expect(fixture.followup).toHaveBeenCalledTimes(2)
     const delivery = fixture.tasks.get(fixture.task.id)?.delivery
     expect(delivery && 'attempts' in delivery).toBe(false)
   })

@@ -1,10 +1,9 @@
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 import { LEAD_PROMPT, WORKER_PROMPT } from './messages.ts'
 import { leadCapabilities } from './capabilities.ts'
-import { executionModes } from './modes.ts'
+import { LEAD_PRESET, WORKER_PRESET } from './workers/catalog.ts'
 
-export const LEAD_PRESET = 'may-orchestrator-lead'
-export const WORKER_PRESET = executionModes[0].preset
+export { LEAD_PRESET, WORKER_PRESET } from './workers/catalog.ts'
 type PluginRow = PresetDefinition['plugins'][number]
 
 function shell(id: string, name: string, disabled?: boolean): PluginRow {
@@ -72,14 +71,14 @@ export function buildPresetDefinitions(): PresetDefinition[] {
           config: { prefix: LEAD_PROMPT, complete: true, includeRuntimeContext: false },
         },
         { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
-        ...leadCapabilities.flatMap(capability => capability.plugin ? [capability.plugin] : []),
-        // ask_user_question 由 questionTool 在选装该能力的会话中注册；避免与原生工具撞名。
+        ...leadCapabilities.map(capability => capability.plugin),
+        // request_user_input 由 Orchestrator 在 Agent 作用域注册。
         compaction,
       ],
     },
-    ...executionModes.map(mode => ({
-      id: mode.preset,
-      name: mode.name,
+    {
+      id: WORKER_PRESET,
+      name: '通用执行',
       order: 20,
       description: '可使用宿主与用户安装的全部工具执行任务（含子智能体与后台任务）；禁止编排循环与 orchestrator 工具，通过 task_* 上报工具汇报状态与维护待办/日程',
       plugins: [
@@ -88,7 +87,7 @@ export function buildPresetDefinitions(): PresetDefinition[] {
           name: '@deepseek-ai/dsh-persona',
           // rc.2 起 persona suffix 不再支持 {{cwd}} 模板变量（严格插值，仅 provider/model）；
           // 平台 dsh-working-directory 已给每个会话注入 Current working directory，无需手写。
-          config: { prefix: mode.prompt ?? WORKER_PROMPT },
+          config: { prefix: WORKER_PROMPT },
         },
         ...basics,
         bash,
@@ -111,9 +110,8 @@ export function buildPresetDefinitions(): PresetDefinition[] {
         { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', config: { fetch: true, searchTimeoutMs: 60_000 } },
         { id: 'present', name: '@deepseek-ai/dsh-tool-present' },
         { id: 'tool-plugin-manager', name: '@deepseek-ai/dsh-plugin-manager/tools' },
-        ...mode.plugins ?? [],
         compaction,
       ],
-    })),
+    },
   ]
 }

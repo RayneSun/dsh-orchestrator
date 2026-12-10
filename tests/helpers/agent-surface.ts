@@ -1,3 +1,4 @@
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { createScope } from '@deepseek-ai/dsh-scope'
@@ -16,7 +17,7 @@ export async function agentSurface(providers: Record<string, unknown> = {}) {
   nativeExecutor(ctx)
   const preset = {}
   const presetScope = createScope(ctx, preset)
-  const agent = { session: { id: 'lead', header: { cwd: '/tmp' } }, ctx: undefined as Context }
+  const agent = { options: {}, inbox: { nextTurn: [], nextStep: [], splice: () => [] }, session: { id: 'lead', header: { cwd: '/tmp' }, surface: { nodes: [] } }, ctx: undefined as Context }
   const scope = createScope(ctx, agent, { parent: preset })
   agent.ctx = scope.ctx
   const register = (name: string, target = ctx) => target.tools.register(defineTool({
@@ -24,7 +25,7 @@ export async function agentSurface(providers: Record<string, unknown> = {}) {
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }, execute: async () => name,
   }))
   return {
-    ctx, agent, presetScope, register,
+    ctx, agent: agent as unknown as Agent, presetScope, register,
     names: () => ctx.tools.schemas(agent).map(tool => tool.name).sort(),
     dispose: async () => {
       await scope.dispose()

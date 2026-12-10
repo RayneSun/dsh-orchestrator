@@ -1,4 +1,4 @@
-import type { Snapshot, TaskSnapshot } from '../types.ts'
+import type { Snapshot } from '../types.ts'
 
 export const BOARD_KIND = 'orchestratorBoard'
 export const BOARD_REVEAL_EVENT = 'orchestrator:board-reveal'
@@ -15,7 +15,7 @@ interface AttentionSidebar {
   openTab(kind: string, options: { params: { sessionId: string } }): void
 }
 
-/** 只在任务新进入待操作时唤醒看板；已经看着看板时不重复聚焦或改变布局。 */
+/** 新请求到达时唤醒看板。已经打开时保留当前焦点和布局。 */
 export function watchInputRequired(options: {
   sessionId: string
   orchestrator: AttentionSnapshotClient
@@ -23,7 +23,7 @@ export function watchInputRequired(options: {
   sidebarRight: AttentionSidebar
 }): () => void {
   const { sessionId, orchestrator, remoteEvents, sidebarRight } = options
-  let previous: Map<string, TaskSnapshot['status']> | undefined
+  let previous: Set<string> | undefined
   let requestSeq = 0
   let disposed = false
 
@@ -32,10 +32,11 @@ export function watchInputRequired(options: {
     try {
       const result = await orchestrator.snapshot({ parentSessionId: sessionId })
       if (disposed || seq !== requestSeq || result.ok !== true) return
-      const next = new Map(result.value.tasks.map(task => [task.id, task.status]))
-      const hasNewInput = previous !== undefined && result.value.tasks.some(task =>
-        task.status === 'input_required' && previous?.get(task.id) !== 'input_required'
-      )
+      const next = new Set(result.value.tasks.flatMap(task =>
+        task.pendingRequests?.map(request => JSON.stringify([task.id, request.requestId])) ?? [],
+      ))
+      const baseline = previous
+      const hasNewInput = baseline !== undefined && Array.from(next).some(key => !baseline.has(key))
       previous = next
       if (!hasNewInput) return
 

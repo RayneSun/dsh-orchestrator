@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { BOARD_KIND, watchInputRequired } from '../src/client/task-attention.ts'
 import type { TaskSnapshot, TaskStatus } from '../src/types.ts'
 
-function task(status: TaskStatus, id = 'task-1'): TaskSnapshot {
-  return { id, status } as TaskSnapshot
+function task(status: TaskStatus, requests = status === 'input_required' ? ['req-1'] : []): TaskSnapshot {
+  return { id: 'task-1', status, pendingRequests: requests.map(requestId => ({ requestId, title: '待答' })) } as TaskSnapshot
 }
 
 function ok(tasks: TaskSnapshot[]) {
@@ -88,6 +88,19 @@ describe('待操作看板提醒', () => {
 
     await harness.emit()
     expect(harness.sidebarRight.openTab).not.toHaveBeenCalled()
+    await harness.emit()
+    expect(harness.sidebarRight.openTab).toHaveBeenCalledOnce()
+    harness.stop()
+  })
+
+  it('任务仍待答时，新增一个 Core 请求也会唤醒看板', async () => {
+    const harness = createHarness({ initial: [task('input_required', ['req-1'])] })
+    harness.snapshot
+      .mockResolvedValueOnce(ok([task('input_required', ['req-1', 'req-2'])]))
+      .mockResolvedValueOnce(ok([task('input_required', ['req-2'])]))
+    await flush()
+    await harness.emit()
+    expect(harness.sidebarRight.openTab).toHaveBeenCalledOnce()
     await harness.emit()
     expect(harness.sidebarRight.openTab).toHaveBeenCalledOnce()
     harness.stop()

@@ -29,6 +29,7 @@ for (const [key, expected] of requiredExports) {
 }
 
 for (const forbiddenDependency of [
+  '@changfenhuang/dsh-genui',
   '@deepseek-ai/dsh-tools',
   '@milkuovo/dsh-computer-use',
   '@wxg-prc-cpg/browser-skill-dsh-plugin',
@@ -38,8 +39,11 @@ for (const forbiddenDependency of [
     fail(`removed or host-owned dependency is still declared: ${forbiddenDependency}`)
   }
 }
-if (pkg.dependencies?.['@changfenhuang/dsh-genui'] !== '0.15.0') {
-  fail('@changfenhuang/dsh-genui must be an ordinary pinned dependency so the bundle installs it')
+for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+  if (pkg[field]?.['@cmjt/dsh-personal-memory']) fail(`${field} still declares the removed personal memory package`)
+}
+if (pkg.peerDependencies?.['dsh-interaction-core'] !== '0.1.8' || !pkg.dsh.client.inject.includes('dsh-interaction-core')) {
+  fail('Interaction Core 0.1.8 must be installed as a companion plugin and injected into the Web client')
 }
 
 const client = read('lib/client.js').trimStart()
@@ -52,7 +56,7 @@ if (!client.includes('require("react")') && !client.includes("require('react')")
 const { TYPERT: host } = await import(new URL('../lib/typert.host.js', import.meta.url))
 const { TYPERT_REMOTE: remote } = await import(new URL('../lib/typert.remote-client.js', import.meta.url))
 if (host?.face !== 'host') fail('host typert face missing')
-const expectedIds = ['snapshot', 'setScheduleStatus', 'answerTaskQuestions', 'questionRequests', 'answerDirectQuestion']
+const expectedIds = ['snapshot', 'setScheduleStatus']
   .map(method => `${pkg.name}#orchestrator/${method}`).sort()
 for (const [label, manifest, descriptors] of [
   ['host', host, host?.invocations],
@@ -64,13 +68,15 @@ for (const [label, manifest, descriptors] of [
 }
 
 const bundleRows = [...read('cordis.patch.yml').matchAll(/^\s*- id: ([^\s]+)\r?\n\s+name: (["'])([^"'\r\n]+)\2[ \t]*$/gm)]
-for (const [id, expected] of [
-  ['may-dsh-orchestrator', pkg.name],
-  ['dsh-personal-memory', '@cmjt/dsh-personal-memory'],
-  ['dsh-genui', '@changfenhuang/dsh-genui'],
-]) {
-  const rows = bundleRows.filter(row => row[1] === id)
-  if (rows.length !== 1 || rows[0][3] !== expected) fail(`bundle row ${id} must reference ${expected} exactly once`)
+const orchestratorRows = bundleRows.filter(([, id]) => id === 'may-dsh-orchestrator')
+if (orchestratorRows.length !== 1 || orchestratorRows[0][3] !== pkg.name) {
+  fail(`bundle row may-dsh-orchestrator must reference ${pkg.name} exactly once`)
+}
+if (bundleRows.some(([, , , name]) => name === 'dsh-interaction-core' || name === '@changfenhuang/dsh-genui')) {
+  fail('the Orchestrator bundle must leave Interaction Core activation to its companion plugin')
+}
+if (bundleRows.some(([, id, , name]) => id === 'dsh-personal-memory' || name === '@cmjt/dsh-personal-memory')) {
+  fail('the Orchestrator bundle still activates the removed personal memory package')
 }
 
 const [report] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json'], {
@@ -87,7 +93,6 @@ for (const required of [
   'lib/client.js',
   'lib/typert.host.js',
   'lib/typert.remote-client.js',
-  'genui-card-skill.md',
   'docs/vendor/fullcalendar/LICENSE.md',
   'docs/vendor/temporal-polyfill/LICENSE',
 ]) {

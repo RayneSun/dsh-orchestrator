@@ -1,6 +1,6 @@
 {
   "name": "@cmjt/dsh-orchestrator",
-  "version": "0.3.24",
+  "version": "0.3.25-alpha.9",
   "description": "DSH 主控助理编排插件：Lead 通过持久子会话和 TaskRun 分发后台任务",
   "type": "module",
   "main": "./lib/index.js",
@@ -16,7 +16,6 @@
     "cordis.patch.yml",
     "LICENSE",
     "README.md",
-    "genui-card-skill.md",
     "docs/vendor/fullcalendar/LICENSE.md",
     "docs/vendor/temporal-polyfill/LICENSE"
   ],
@@ -31,13 +30,12 @@
     "verify:packaging": "node scripts/verify-packaging.mjs"
   },
   "dependencies": {
-    "@changfenhuang/dsh-genui": "0.15.0",
-    "@cmjt/dsh-personal-memory": "0.4.6",
     "@fullcalendar/react": "7.1.5",
     "temporal-polyfill": "1.0.7",
     "zod": "^4.4.3"
   },
   "peerDependencies": {
+    "dsh-interaction-core": "0.1.8",
     "@deepseek-ai/cordis": "^4.1.0",
     "@deepseek-ai/dsh-agent": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-agent-preset-registry": "^0.2.2-rc.1",
@@ -48,6 +46,7 @@
     "@deepseek-ai/dsh-session-title": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-storage-domain": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-subagent": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-tools": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-typert-protocol": "^0.2.2-rc.1",
     "@deepseek-ai/schemastery": "^3.19.0"
@@ -98,7 +97,8 @@
         "@deepseek-ai/dsh-client-ui-slots",
         "@deepseek-ai/dsh-client-ui-workspace",
         "@deepseek-ai/dsh-client-ui-settings",
-        "@deepseek-ai/dsh-client-ui-plugin-manager"
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "dsh-interaction-core"
       ],
       "immediately": true,
       "external": [
@@ -108,6 +108,9 @@
     }
   },
   "peerDependenciesMeta": {
+    "dsh-interaction-core": {
+      "optional": true
+    },
     "@deepseek-ai/cordis": {
       "optional": true
     },
@@ -127,6 +130,9 @@
       "optional": true
     },
     "@deepseek-ai/dsh-subagent": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-system-prompt": {
       "optional": true
     },
     "@deepseek-ai/dsh-tools": {

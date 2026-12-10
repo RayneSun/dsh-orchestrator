@@ -85,9 +85,7 @@ describe('todoStatusSection 投递附言', () => {
 describe('prompt 编排约定', () => {
   it('Lead prompt 只描述 Worker 业务能力，不暴露 Worker 工具与上报协议', () => {
     expect(LEAD_PROMPT).toContain('用户待办/日程管理')
-    expect(LEAD_PROMPT).toContain('记忆管理')
-    expect(LEAD_PROMPT).toContain('memory_search / memory_read')
-    expect(LEAD_PROMPT).toContain('memory_search')
+    expect(LEAD_PROMPT).not.toMatch(/memory_(?:search|read)|记忆管理/)
     expect(LEAD_PROMPT).toContain('制作 PPT')
     expect(LEAD_PROMPT).toContain('联网检索与信息整理')
     expect(LEAD_PROMPT).toContain('DSH-UI 可视化')
@@ -117,31 +115,19 @@ describe('prompt 编排约定', () => {
   })
 
   it('环境能力索引只列名称并禁止在派发文案中引用', () => {
-    const text = renderWorkerCapabilityIndex({ tools: ['bash', 'web_search'], skills: ['genui'] })
+    const text = renderWorkerCapabilityIndex({ tools: ['bash', 'web_search'], skills: ['genui'] }, [])
     expect(text).toContain('工具：bash、web_search')
     expect(text).toContain('Skills：genui')
     expect(text).toContain('不是使用说明')
     expect(text).toContain('禁止在 dispatch 的 prompt/acceptanceCriteria')
   })
 
-  it('Worker prompt 约定 result/card/artifacts 分工、去重且 result 不含路径', () => {
-    expect(WORKER_PROMPT).toContain('禁止出现任何文件路径')
-    expect(WORKER_PROMPT).toContain('忽略具体实现细节')
-    expect(WORKER_PROMPT).toContain('只阐述用户原始需求对应的结果')
-    expect(WORKER_PROMPT).toContain('不写怎么做')
-    expect(WORKER_PROMPT).toContain('只放用户需要打开的关键产物文件')
-    expect(WORKER_PROMPT).toContain('制品正文内容不要复制进 result 或 card')
-  })
-
-  it('Worker prompt 约定 progressNote 拟人化幽默风格', () => {
-    expect(WORKER_PROMPT).toContain('拟人口吻')
-    expect(WORKER_PROMPT).toContain('不许编造')
+  it('common persona 不携带仅在派发轮次可用的专项说明', () => {
+    expect(WORKER_PROMPT).not.toMatch(/task_\*|task_(running|completed|failed|todo)|uiRef|reasonCode/)
   })
 
   it('Worker 咨询用户必须通过阻塞问题卡，不允许正文提问后结束', () => {
-    expect(WORKER_PROMPT).toContain('凡需要咨询用户')
-    expect(WORKER_PROMPT).toContain('都必须调用此工具')
-    expect(WORKER_PROMPT).toContain('禁止只在回复正文提问后结束')
+    expect(WORKER_PROMPT).toContain('调用 request_user_input 并等待实际答复')
   })
 
   it('Worker prompt 约定重复模式主动建议定时任务', () => {
@@ -149,12 +135,4 @@ describe('prompt 编排约定', () => {
     expect(WORKER_PROMPT).toContain('schedule_create 绑定本会话')
   })
 
-  it('Worker prompt 引导按事件填全起止与提醒时间', () => {
-    expect(WORKER_PROMPT).toContain('# 用户待办/日程（task_todo）')
-    expect(WORKER_PROMPT).toContain('尽量填全 startAt/endAt/remindAt')
-    expect(WORKER_PROMPT).toContain('根据事件类型合理估计')
-    expect(WORKER_PROMPT).toContain('自行选择合理的提前量')
-    expect(WORKER_PROMPT).toContain('不要对所有事项套用固定提前时间')
-    expect(WORKER_PROMPT).toContain('若判断提前 20 分钟合适')
-  })
 })

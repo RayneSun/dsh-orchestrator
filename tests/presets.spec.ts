@@ -69,16 +69,14 @@ describe('Orchestrator agent presets', () => {
     }
   })
 
-  it('Worker persona 固化了 task_* 协议和通用约束', () => {
+  it('common persona 只提供通用执行约束', () => {
     const persona = byId.get(WORKER_PRESET)!.plugins.find(row => row.id === 'persona')
     const prefix = String((persona!.config as { prefix: string }).prefix)
-    expect(prefix).toContain('task_completed')
-    expect(prefix).toContain('completed')
+    expect(prefix).not.toMatch(/task_(running|completed|failed|todo)/)
     expect(prefix).toContain('工作区')
-    // 安全边界（memory 纪律由 dsh-personal-memory 自身注入，不在 persona 双写）
-    expect(prefix).toContain('reasonCode')
+    // 安全边界
     expect(prefix).toContain('系统阻碍')
-    expect(prefix).toContain('input_required')
+    expect(prefix).toContain('request_user_input')
     expect(prefix).toContain('subagent')
     expect(prefix).not.toContain('禁止再派生')
   })

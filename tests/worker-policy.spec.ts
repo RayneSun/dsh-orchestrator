@@ -16,14 +16,14 @@ describe('统一 Worker 权限', () => {
 
   it('禁止 Worker 直接向用户提问，要求改走 input_required + question', () => {
     for (const name of ['ask_user_question', 'ask_user']) {
-      expect(isWorkerToolForbidden(name)).toContain('task_input_required')
+      expect(isWorkerToolForbidden(name)).toContain('request_user_input')
     }
   })
 
   it('放行执行类、浏览器、MCP 和用户安装的工具', () => {
     for (const name of [
       'read', 'write', 'edit', 'str_replace_editor', 'bash', 'pwsh', 'run_code',
-      'glob', 'grep', 'web_search', 'web_fetch', 'task_running', 'task_completed', 'task_failed', 'task_input_required', 'task_todo',
+      'glob', 'grep', 'web_search', 'web_fetch', 'task_running', 'task_completed', 'task_failed', 'task_todo',
       'job_list', 'job_output', 'job_kill', 'todo_write', 'goal_create',
       'subagent', 'subagent_fork', 'interrupt_agent', 'send_message', 'list_subagent_models',
       'browser_session', 'browser_page', 'browser_interact',

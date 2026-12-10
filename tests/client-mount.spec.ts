@@ -13,16 +13,22 @@ function createHarness() {
 
   const entries: Array<{ name: string; options: any; component: unknown }> = []
   const tabDispose = vi.fn()
-  const slotDisposes = [vi.fn(), vi.fn(), vi.fn()]
+  const slotDisposes = [vi.fn(), vi.fn(), vi.fn(), vi.fn()]
   const scopedRemote = { ...rootRemote, orchestrator: { snapshot } }
   const uiWorkspace = { openSession: vi.fn() }
   const sidebarRight = { openTab: vi.fn(), active: vi.fn(), isExpanded: vi.fn(() => false) }
+  const interaction = { RequestView: vi.fn(), CardDialog: vi.fn(), DisplayView: vi.fn(), LegacyCardView: vi.fn() }
 
   const scoped: any = {
     remote: scopedRemote,
+    get: vi.fn((name: string) => name === 'dshInteractionClient' ? interaction : undefined),
     uiWorkspace,
     sidebarRight,
     sidebarRightTabs: { register: vi.fn(() => tabDispose) },
+    configForms: {
+      get: vi.fn(() => ({})),
+      whileServed: vi.fn((_namespaces: string[], register: () => unknown) => register()),
+    },
     effect: vi.fn((dispose: () => unknown) => { void dispose() }),
     slots: {
       inject: vi.fn((name: string, factory: () => unknown) => {
@@ -44,7 +50,7 @@ function createHarness() {
       return Object.assign(Promise.resolve(), { dispose: vi.fn(async () => undefined) })
     }),
   }
-  return { root, entries, snapshot, sidebarRight, scoped }
+  return { root, entries, snapshot, sidebarRight, scoped, interaction }
 }
 
 describe('client orchestrator mount', () => {
@@ -55,8 +61,12 @@ describe('client orchestrator mount', () => {
     expect(harness.root.remote.$mount).toHaveBeenCalledOnce()
     expect(harness.root.inject).toHaveBeenCalledTimes(2)
     expect(harness.root.inject.mock.calls[0]![0]).toEqual(['remote.session'])
-    expect(harness.root.inject.mock.calls[1]![0]).toContain('remote.orchestrator')
+    expect(harness.root.inject.mock.calls[1]![0]).toEqual(expect.arrayContaining(['remote.orchestrator', 'dshInteractionClient']))
     expect(() => harness.root.remote.orchestrator).toThrow('without inject')
+    expect(harness.entries).toContainEqual(expect.objectContaining({
+      name: 'plugins.row.config',
+      options: expect.objectContaining({ key: '@cmjt/dsh-orchestrator#may-dsh-orchestrator' }),
+    }))
 
     const body = harness.entries.find(
       entry => entry.name === 'sidebar.right.pane.tab' && entry.options.key === '@cmjt/dsh-orchestrator/board',
@@ -67,6 +77,8 @@ describe('client orchestrator mount', () => {
     expect(await props.orchestrator.snapshot({ parentSessionId: 'parent-session' })).toMatchObject({ ok: true })
     expect(props.remoteEvents.$on).toBe(harness.scoped.remote.$on)
     expect(props.uiWorkspace.openSession).toBe(harness.scoped.uiWorkspace.openSession)
+    expect(props.interaction).toBe(harness.interaction)
+    expect(harness.entries.some(entry => entry.name === 'shell.overlay')).toBe(false)
 
     const header = harness.entries.find(entry => entry.options.id === '@cmjt/dsh-orchestrator/header')
     const headerProps = header!.options.inject('parent-session')
