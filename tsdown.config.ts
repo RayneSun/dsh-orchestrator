@@ -42,7 +42,7 @@ const esm = {
 export default defineConfig([
   {
     name: `${pkg.name}/host`,
-    entry: { index: 'src/index.ts' },
+    entry: { index: 'src/index.ts', 'worker-runtime': 'src/workers/preset-runtime.ts' },
     outDir: 'lib',
     ...esm,
   },

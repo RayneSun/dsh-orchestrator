@@ -1,6 +1,4 @@
-import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { createSystemMessage, type ContextFormed } from '@deepseek-ai/dsh-llm'
-import { joinContextSections } from '@deepseek-ai/dsh-system-prompt'
+import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import {
   TASK_COMPLETED_TOOL_PARAMETERS, TASK_FAILED_TOOL_PARAMETERS,
   TASK_RUNNING_TOOL_PARAMETERS, TASK_TODO_TOOL_PARAMETERS,
@@ -9,6 +7,7 @@ import type { TaskReportStatus } from '../types.ts'
 import { statusConcludesTurn } from '../state-machine.ts'
 import { toJson } from '../json.ts'
 import type { WorkerExecutions, WorkerExecution } from './execution.ts'
+import { retireRuntimeGuidance } from './runtime-guidance.ts'
 
 export const sharedJsonOutput = {
   schema: { type: 'json' as const },
@@ -28,7 +27,7 @@ const reports = [
     status: 'completed',
     parameters: TASK_COMPLETED_TOOL_PARAMETERS,
     description: '提交当前任务的成功结果并结束本轮。',
-    guidance: '请在提交前准备完成所有结果、展示和制品。子智能体或后台任务完成后仍由当前 Worker 提交，Lead 据此交付给用户。',
+    guidance: '请在提交前准备完成所有结果、展示和制品。需要交付 create_ui 生成的卡片时，把工具返回的 uiRef 填入同名字段，result 只写正文。子智能体或后台任务完成后仍由当前 Worker 提交，Lead 据此交付给用户。',
   },
   {
     name: 'task_failed',
@@ -47,26 +46,9 @@ const managedToolNames = new Set<string>([...reports.map(tool => tool.name), tod
 const guidanceContext = 'orchestrator:managed-worker-tools'
 type WorkerAgent = NonNullable<ToolRunContext['agent']>
 
-function retireGuidance(session: WorkerAgent['session'], turn: number, step: number, current: string): void {
-  for (const seq of [...session.surface.nodes]) {
-    const event = session.eventAt(seq)
-    if (event?.type !== 'user/message') continue
-    const source = event.data.source as { kind: string } & ContextFormed
-    if (source.kind !== 'runtime-context' || source.form !== 'snapshot') continue
-    const guidance = source.sections.find(section => section.name === guidanceContext)
-    if (!guidance || guidance.text === current) continue
-    const sections = source.sections.filter(section => section.name !== guidanceContext)
-    const intent = { surfaceOp: { op: 'replace' as const, startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] }
-    if (sections.length === 0) {
-      session.append('system/message', { turn, step, message: createSystemMessage('') }, intent)
-    } else {
-      session.append('user/message', {
-        ...event.data,
-        source: { ...source, sections } as typeof event.data.source,
-        content: [{ type: 'text', text: joinContextSections(sections) }],
-      }, intent)
-    }
-  }
+const workerReportTools = new WeakSet<ToolDefinition>()
+export function isWorkerReportTool(tool: ToolDefinition | undefined): boolean {
+  return tool !== undefined && workerReportTools.has(tool)
 }
 
 export function registerWorkerTools(
@@ -84,7 +66,7 @@ export function registerWorkerTools(
   }
 
   for (const tool of reports) {
-    keep(agent.ctx.tools.register(defineTool({
+    const definition = defineTool({
       name: tool.name,
       description: tool.description,
       parameters: tool.parameters,
@@ -95,15 +77,21 @@ export function registerWorkerTools(
         if (statusConcludesTurn(result.status)) exec.concludeTurn()
         return toJson(result)
       },
-    }), { when }))
+    })
+    workerReportTools.add(definition)
+    keep(agent.ctx.tools.register(definition, { when }))
   }
-  if (taskTodo) keep(agent.ctx.tools.register(defineTool({
-    name: todoTool.name,
-    description: todoTool.description,
-    parameters: TASK_TODO_TOOL_PARAMETERS,
-    output: sharedJsonOutput,
-    execute: async (args: unknown, exec: ToolRunContext) => toJson(await todo(args, requireExecution(exec), exec)),
-  }), { when }))
+  if (taskTodo) {
+    const definition = defineTool({
+      name: todoTool.name,
+      description: todoTool.description,
+      parameters: TASK_TODO_TOOL_PARAMETERS,
+      output: sharedJsonOutput,
+      execute: async (args: unknown, exec: ToolRunContext) => toJson(await todo(args, requireExecution(exec), exec)),
+    })
+    workerReportTools.add(definition)
+    keep(agent.ctx.tools.register(definition, { when }))
+  }
 
   const guidanceByTurn = new WeakMap<AbortSignal, string>()
   const guidedTools = taskTodo ? [...reports, todoTool] : reports
@@ -115,8 +103,8 @@ export function registerWorkerTools(
     text: ({ signal, toolSet }) => {
       if (!when()) return ''
       if (!toolSet) return signal ? guidanceByTurn.get(signal) ?? '' : ''
-      const visible = new Set(agent.ctx.tools.schemas(agent, toolSet).map(tool => tool.name))
-      const lines = guidedTools.filter(tool => visible.has(tool.name)).map(tool => `- \`${tool.name}\`：${tool.guidance}`)
+      const lines = guidedTools.filter(({ name }) => isWorkerReportTool(agent.ctx.tools.get(name, agent, toolSet)))
+        .map(tool => `- \`${tool.name}\`：${tool.guidance}`)
       const text = lines.length ? `# 任务工具\n\n${lines.join('\n')}` : ''
       if (signal) guidanceByTurn.set(signal, text)
       return text
@@ -131,7 +119,7 @@ export function registerWorkerTools(
     const changed = previousGuidance !== current
     // RC1's required runtime context survives complete personas and is retained in history.
     // Retire only this plugin's obsolete section before admitting the next request.
-    if (changed) retireGuidance(agent.session, turn, step, current)
+    if (changed) retireRuntimeGuidance(agent.session, turn, step, guidanceContext, current)
     previousGuidance = current
     const hadManagedTools = agent.session.requestHeader()?.tools?.some(tool => managedToolNames.has(tool.name)) ?? false
     if (!changed && hadManagedTools === when()) return decision

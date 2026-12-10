@@ -17,6 +17,7 @@ export interface InteractionCore {
   }): ToolDefinition
   createUi: ToolDefinition
   genui: { name: string; description: string; content: string; source: 'runtime'; invocation: { modelInvocable: boolean; userInvocable: boolean } }
+  genuiContext?: { name: string; text: string }
   read(sessionId: string): { requests: (ExecutionOrigin & { requestId: string; status: string; card: { title: string } })[] }
   subscribe(sessionId: string, notify: () => void): () => void
   bind(exec: ToolRunContext): {

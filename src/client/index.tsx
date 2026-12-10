@@ -113,9 +113,9 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
   }
 
   let settings: { dispose(): Promise<void> } | undefined
-  // 设置卡片挂载失败不拖垮看板；remote.session 必须在显式 inject 子作用域读取。
+  // 设置卡片在自己的注入作用域读取模型与编排接口。
   try {
-    settings = client.inject(['remote.session'], registerSettingsCard)
+    settings = client.inject(['remote.session', 'remote.orchestrator'], registerSettingsCard)
     await settings
   } catch (error) {
     console.error('orchestrator settings card mount failed', error)

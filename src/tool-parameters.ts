@@ -95,7 +95,7 @@ export const TASK_COMPLETED_TOOL_PARAMETERS = {
   header: HEADER_PARAM,
   progressNote: PROGRESS_NOTE_PARAM,
   result: { type: 'string', required: true, description: '用简短正文回答用户原始需求。省略执行过程、工具和所有文件路径。展示卡和制品已表达的内容无需重复。' },
-  uiRef: { type: 'string', description: '结构化明细使用本次派发中 create_ui 返回的展示引用。组件规范见 genui 技能。' },
+  uiRef: { type: 'string', description: '需要交付卡片时必填。填入本次派发中 create_ui 返回的展示引用，也就是其 uiRef 字段值。' },
   artifacts: { type: 'array', items: { type: 'string' }, description: '只放用户需要打开的关键制品，使用子工作区相对路径。制品正文无需复制进结果或展示卡。' },
 } as const
 

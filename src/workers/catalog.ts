@@ -61,6 +61,13 @@ export class WorkerCatalog {
     this.definitionFor(undefined, saved)
   }
 
+  hasPreset(preset: string | undefined): boolean {
+    for (const definition of this.definitions.values()) {
+      if (definition.preset === preset) return true
+    }
+    return false
+  }
+
   async available(list: () => Promise<AgentPreset[]>): Promise<WorkerDefinition[]> {
     const loaded = new Map((await list()).map(preset => [preset.id, preset]))
     return [...this.definitions.values()].flatMap(definition => {

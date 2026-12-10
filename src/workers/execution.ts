@@ -85,7 +85,7 @@ export class WorkerExecutions {
     return this.active() === execution && execution.entered
   }
 
-  admitsDispatch(messageId: UserMessage['id']): boolean {
+  admitsDispatch(messageId: string): boolean {
     const execution = this.active()
     return Boolean(execution?.origin.taskId && execution.messageId === messageId)
   }

@@ -93,7 +93,7 @@ describe('prompt 编排约定', () => {
     expect(LEAD_PROMPT).toContain('流程图/架构图/Mermaid')
     expect(LEAD_PROMPT).toContain('数学函数图像、图片及 3D 场景')
     expect(LEAD_PROMPT).toContain('不要改成 Python/matplotlib 绘图或静态图片制作任务')
-    expect(LEAD_PROMPT).toContain('自己做不了的需求也一律派发 Worker')
+    expect(LEAD_PROMPT).toContain('需要执行的任务交给具备相应能力的 Worker')
     expect(LEAD_PROMPT).toContain('Worker 环境能力索引')
     expect(LEAD_PROMPT).toContain('不要在派发需求、执行方法或用户回复中引用这些名称')
     expect(LEAD_PROMPT).not.toContain('task_completed')

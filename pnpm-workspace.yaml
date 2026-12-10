@@ -1,4 +1,6 @@
 overrides:
+  # DSH loads this companion from the profile. Local development uses the host contract.
+  '@cmjt/dsh-orchestrator>dsh-interaction-core': '-'
   zod: 4.4.3
 
 minimumReleaseAgeExclude:

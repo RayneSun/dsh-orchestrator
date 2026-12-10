@@ -60,13 +60,15 @@ describe('client orchestrator mount', () => {
 
     expect(harness.root.remote.$mount).toHaveBeenCalledOnce()
     expect(harness.root.inject).toHaveBeenCalledTimes(2)
-    expect(harness.root.inject.mock.calls[0]![0]).toEqual(['remote.session'])
+    expect(harness.root.inject.mock.calls[0]![0]).toEqual(['remote.session', 'remote.orchestrator'])
     expect(harness.root.inject.mock.calls[1]![0]).toEqual(expect.arrayContaining(['remote.orchestrator', 'dshInteractionClient']))
     expect(() => harness.root.remote.orchestrator).toThrow('without inject')
     expect(harness.entries).toContainEqual(expect.objectContaining({
-      name: 'plugins.row.config',
-      options: expect.objectContaining({ key: '@cmjt/dsh-orchestrator#may-dsh-orchestrator' }),
+      name: 'plugins.item',
+      options: expect.objectContaining({ id: '@cmjt/dsh-orchestrator/settings', label: expect.any(Function) }),
     }))
+    expect(harness.entries.some(entry => entry.name === 'plugins.row.config')).toBe(false)
+    expect(harness.scoped.configForms.get).toHaveBeenCalledWith('may-dsh-orchestrator')
 
     const body = harness.entries.find(
       entry => entry.name === 'sidebar.right.pane.tab' && entry.options.key === '@cmjt/dsh-orchestrator/board',

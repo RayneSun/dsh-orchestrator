@@ -7,9 +7,10 @@ import { createConversation, createTask, taskSchema, taskTodoInputSchema, type C
 
 it('创建 Worker 时先挂载预设，而不只写入 session header', async () => {
   const mount = vi.fn(async () => ({ id: 'may-orchestrator-worker' }))
+  const select = vi.fn()
   const create = vi.fn(async (options: { setup: (ctx: object) => Promise<void> }) => {
     await options.setup({})
-    return { agent: { session: { id: 'worker' } } }
+    return { agent: { session: { id: 'worker' }, model: { current: () => undefined, select } } }
   })
   const service = Object.create(OrchestratorService.prototype)
   Object.assign(service, {
@@ -27,10 +28,13 @@ it('创建 Worker 时先挂载预设，而不只写入 session header', async ()
     setup: expect.any(Function),
   }))
   expect(mount).toHaveBeenCalledWith({}, 'may-orchestrator-worker')
-  await service.createWorkerAgent('special', '/tmp/special', {}, '设计', { type: 'test-design', preset: 'design-agent' })
+  const selection = { provider: 'test-provider', model: 'test-model' }
+  await service.createWorkerAgent('special', '/tmp/special', { model: { current: () => selection } }, '设计', { type: 'test-design', preset: 'design-agent' })
   expect(create.mock.lastCall?.[0]).toMatchObject({ meta: { cwd: '/tmp/special', agentPreset: 'design-agent' } })
   expect(create.mock.lastCall?.[0]).not.toHaveProperty('agentOptions')
   expect(mount).toHaveBeenLastCalledWith({}, 'design-agent')
+  expect(select).toHaveBeenCalledOnce()
+  expect(select).toHaveBeenCalledWith(selection)
 })
 
 function harness() {
@@ -361,6 +365,8 @@ describe('受管执行代次', () => {
     const card = { expanded: { blocks: [{ type: 'genui' }] } }
     display.mockReturnValue({ sessionId: 'worker', callId: 'unrelated', rootCallId: 'unrelated', placement: 'reference', card })
     await expect(f.call('reportFromWorker', 'completed', { result: '结果', uiRef }, 'worker')).rejects.toThrow('当前派发')
+    const embedded = { result: ['结果', '', '\x60\x60\x60dsh-ui', uiRef, '\x60\x60\x60'].join('\n') }
+    await expect(f.call('reportFromWorker', 'completed', embedded, 'worker')).rejects.toThrow('当前派发')
     f.tracker.active()?.rootCalls.add('create-ui')
     display.mockReturnValue({ sessionId: 'worker', callId: 'create-ui', rootCallId: 'create-ui', placement: 'reference', card })
     await expect(f.call('reportFromWorker', 'completed', { result: '结果', uiRef }, 'worker')).resolves.toMatchObject({ status: 'completed' })
@@ -369,13 +375,28 @@ describe('受管执行代次', () => {
 
 })
 
-it('先授权 Core 引用再投递 Lead，授权失败可原样重试', async () => {
+it('从结果围栏还原 Core 引用，先授权再投递且授权失败可重试', async () => {
   const f = harness()
+  const uiRef = 'ui_12345678-1234-4234-8234-123456789abc'
+  const embed = '\x60\x60\x60dsh-ui\n' + uiRef + '\n\x60\x60\x60'
+  f.tracker.active()?.rootCalls.add('create-ui')
+  vi.mocked(f.core.resolveDisplay).mockReturnValue({
+    sessionId: 'worker', callId: 'create-ui', rootCallId: 'create-ui', placement: 'reference',
+    card: { expanded: { blocks: [{ type: 'genui' }] } },
+  })
+  const push = vi.fn(async () => ({ status: 'accepted' as const, eventId: 'status:1' }))
+  vi.mocked(f.core.bind).mockReturnValue({ push })
+  await expect(f.call('reportFromWorker', 'completed', { result: '摘要\n\n' + embed }, 'worker'))
+    .resolves.toMatchObject({ status: 'completed' })
+  expect(f.tasks.get('task')).toMatchObject({ result: '摘要', uiRef, delivery: { state: 'pending' } })
+  expect(push).toHaveBeenCalledWith(expect.objectContaining({ payload: { result: '摘要', uiRef } }))
+  await expect(f.call('reportFromWorker', 'completed', { result: '摘要', uiRef }, 'worker'))
+    .resolves.toMatchObject({ status: 'completed' })
+  expect(push).toHaveBeenCalledOnce()
+
   delete f.service.deliverPendingTask
   Object.assign(f.service, { delivering: new Map(), deliveryRerun: new Set(), acceptedDeliveries: new Map() })
-  const uiRef = 'ui_12345678-1234-4234-8234-123456789abc'
-  f.tasks.set('task', { ...f.task, status: 'completed', result: '摘要', uiRef, delivery: { state: 'pending', attempts: 0 } })
-  const followup = vi.fn(() => {
+  const followup = vi.fn((_message: { content: [{ text: string }] }) => {
     expect(f.core.grantDisplay).toHaveBeenLastCalledWith('worker', uiRef, 'lead')
   })
   const session = {}
@@ -387,8 +408,9 @@ it('先授权 Core 引用再投递 Lead，授权失败可原样重试', async ()
   expect(f.tasks.get('task')?.delivery).toMatchObject({ state: 'pending', attempts: 1 })
   await f.service.deliverPendingTask('task')
   expect(followup).toHaveBeenCalledWith(expect.objectContaining({
-    content: [{ type: 'text', text: expect.stringContaining('```dsh-ui\n' + uiRef + '\n```') }],
+    content: [{ type: 'text', text: expect.stringContaining(embed) }],
   }))
+  expect(followup.mock.calls[0][0].content[0].text.split(embed)).toHaveLength(2)
   expect(f.tasks.get('task')?.delivery?.state).toBe('delivered')
 })
 

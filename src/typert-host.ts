@@ -20,6 +20,11 @@ export const TYPERT = {
         name: 'setScheduleStatus',
         signature: 'setScheduleStatus(request: SetScheduleStatusRequest): Promise<SetScheduleStatusResult>',
         tags: [],
+      }, {
+        kind: 'method' as const,
+        name: 'checkWorkerTools',
+        signature: 'checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult>',
+        tags: [],
       }],
       types: [],
     }],

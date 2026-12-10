@@ -8,17 +8,23 @@ export function leadToolAllowList(): string[] {
 }
 
 /** 首方能力必须完整；异常退化为仅保留自身工具的路由会话。 */
-export async function installLeadToolPolicy(agent: Agent, warn: (message: string) => void): Promise<() => unknown> {
+export function installLeadToolPolicy(agent: Agent, warn: (message: string) => void, isCurrent = () => true) {
   const allow = leadToolAllowList()
-  for (let attempt = 0; ; attempt++) {
-    try {
-      // restrict 用过滤前的继承名校验，旧掩码无需先释放，也不枚举第三方工具。
-      return agent.ctx.tools.restrict({ allow })
-    } catch (error) {
-      if (attempt < 2) { await setTimeout(50); continue }
-      warn(`orchestrator: Lead tool policy degraded to routing only: ${String(error)}`)
-      // 空 allow 也失败则向上传播；不能用 guard 充当隐藏。
-      return agent.ctx.tools.restrict({ allow: [] })
+  // Install on the preset-selection event before RC1 resolves the first turn's tools.
+  const install = () => agent.ctx.tools.restrict({ allow })
+  try { return install() } catch { /* 首方工具可能仍在加载。 */ }
+  return retry()
+
+  async function retry() {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await setTimeout(50)
+      if (!isCurrent()) return
+      try { return install() }
+      catch (error) {
+        if (attempt === 0) continue
+        warn(`orchestrator: Lead tool policy degraded to routing only: ${String(error)}`)
+        return agent.ctx.tools.restrict({ allow: [] })
+      }
     }
   }
 }

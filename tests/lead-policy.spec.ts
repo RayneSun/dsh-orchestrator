@@ -37,7 +37,7 @@ describe('Lead roster 提示词', () => {
       on: () => () => {},
     } }
 
-    await service.configureLead(agent)
+    await service.configurePreset(agent)
     const roster = sections.get('orchestrator:roster')!
     const rendered = renderContextSnapshot({
       sections: [],
@@ -50,33 +50,31 @@ describe('Lead roster 提示词', () => {
   })
 })
 describe('Worker 环境能力索引', () => {
-  it('按 Worker scope 获取能力并过滤内部上报与禁用工具', async () => {
+  it('按实际通用预设作用域获取能力并过滤内部上报与禁用工具', async () => {
     const service = Object.create(OrchestratorService.prototype)
-    const agent = { ctx: { get: (name: string) => name === 'skills' ? {
-      list: async (options?: { scope?: object }) => {
-        expect(options?.scope).toBe(agent)
-        return [
-          { name: 'genui', invocation: { modelInvocable: true } },
-          { name: 'hidden', invocation: { modelInvocable: false } },
-        ]
-      },
-    } : undefined } }
+    const common = {}
+    const { core } = interactionFixture()
     Object.assign(service, {
       hostCtx: {
+        agentPresets: { acquireScope: async (id: string) => {
+          if (id !== WORKER_PRESET) throw new Error('未加载标准模式')
+          return { key: common, [Symbol.asyncDispose]: async () => {} }
+        } },
         get: (name: string) => name === 'tools' ? {
-          schemas: (scope?: object) => {
-            expect(scope).toBe(agent)
+          definitions: (scope?: object) => {
+            expect(scope).toBe(common)
             return [
               { name: 'task_running' }, { name: 'orchestrator_dispatch' },
-              { name: 'validate_dsh_ui' }, { name: 'web_search' }, { name: 'bash' },
+              { name: 'validate_dsh_ui' }, { name: 'web_search' }, { name: 'bash' }, { name: 'skill' },
             ]
           },
-        } : undefined,
+        } : name === 'dshMasterInteraction' ? core : undefined,
         logger: { warn: vi.fn() },
       },
     })
-    await service.refreshWorkerCapabilities(agent)
-    expect(service.workerCapabilities).toEqual({ tools: ['bash', 'web_search'], skills: ['genui'] })
+    expect(await service.discoverWorkerCapabilities()).toEqual({
+      tools: ['bash', 'create_ui', 'request_user_input', 'skill', 'web_search'], skills: ['genui'],
+    })
   })
 })
 

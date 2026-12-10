@@ -1,15 +1,15 @@
 # AGENTS.md — dsh-orchestrator 开发指引
 
-面向接管本仓库的 AI 编码助手。读完本文件再动手。当前仓库版本 0.3.25-alpha.9，文档入口见 [docs/README.md](docs/README.md)。
+面向接管本仓库的 AI 编码助手。读完本文件再动手。当前仓库版本 0.3.25-alpha.15，文档入口见 [docs/README.md](docs/README.md)。
 
 ## 项目是什么
 
 `@cmjt/dsh-orchestrator`：DSH（DeepSeek Harness，最低 `0.2.2-rc.1`）的编排插件。
 
 - **Lead**（主会话，预设 `may-orchestrator-lead`）：理解需求、路由、派发、转发结果。继承工具使用 `capabilities.ts` 生成的封闭 allow。完整 persona 排除普通系统提示段，自身挂载编排和 Core 提问工具。
-- **Worker**（持久**根会话**，预设 `may-orchestrator-worker`）：执行任务。不是 subagent——通过 `agents.create` 创建（无 origin/delegationDepth），与主会话同为一等会话，schedule 等仅 depth-0 可用的宿主能力对 Worker 开放。工具按 Worker 预设装配。禁用编排循环和旧版问答及 GenUI 入口，使用 Core 的问答与展示能力。
+- **Worker**（持久**根会话**，预设 `may-orchestrator-worker`）：执行任务。由 `agents.create` 创建，与主会话同为一等会话，可使用原生日程。通用执行采用内置与启用模块的工具和 Skill 白名单，问答及展示由 Interaction Core 提供。专用 Worker 依自己的预设装配。
 - 两层领域模型：**Conversation**（持久子会话/工作流）1—N **TaskRun**（一次派发）。
-- 技术栈：pnpm + TypeScript + Cordis + Zod + tsdown + vitest。4 个入口：主插件、client（看板 React）、typert host/remote（看板数据和日程）。
+- 技术栈：pnpm + TypeScript + Cordis + Zod + tsdown + vitest。构建入口包括主插件、client、typert host/remote 和通用执行的 worker-runtime。
 
 底层 agents.create 不会仅凭 meta.agentPreset 装载预设：创建 Worker 时须通过 setup 调用 agentPresets.mount，否则 bash/read/write 等预设工具不会进入模型可见清单。冷恢复由平台 sessionController 装载。
 
@@ -90,7 +90,7 @@ npm pack --pack-destination dist      # 产物 dist/cmjt-dsh-orchestrator-<versi
 - 终态投递（delivery outbox）由状态机在迁移时统一挂起，**不要**在创建任务或别处预挂 `delivery: pending`（否则看板对运行中任务误报"同步中"）。
 - **终态投递开关**：`OrchestratorService.static Config`（schemastery）声明 3 个 volatile 布尔（deliverOnCompleted/Failed/Interrupted，默认全部 true；input_required 恒不投递，无对应开关或死字段）。volatile 改动经 loader `_commitVolatile` 即时生效、不重启 fiber；服务构造器第二参数接收 volatile 引用（`.get()` 实时读）。判定收敛在纯函数 `deliveryEnabledFor(toggles, status)` 与 `gateTaskDelivery(task, toggles)`（state-machine.ts），挂接点：reportFromWorker 两处 transitionTask 后、onWorkerTurnEnd（manual_stop/failed）、failLaunch、deliverPendingTask 兜底（关闭时清掉存量 pending，不补投）。语义分界：开关只影响"消息是否回投主会话"，上报的状态与进展总是持久化并更新 roster/看板——silent 是整会话不投，开关是按状态不投。
 - **Worker 默认模型**：Config 另有 volatile `workerProvider/workerModel/workerReasoningEffort`（空串=未设置）；设置卡片从 `remote.session.modelCatalog()` 渲染模型与推理强度下拉框。新 common Worker 优先使用目录中可用的默认设置，否则沿用 Lead pending → 最近请求头 → 全局默认；旧 common Worker 仅在原模型明确不在目录时通过 `agent.model.current()/select()` 检查/重选，目录查询失败不乱切换，也不重建会话。
-- **设置页（客户端）**：`src/client/settings-card.tsx` 注册 `plugins.row.config` 槽（key `<包名>#<行id>` = `@cmjt/dsh-orchestrator#may-dsh-orchestrator`），入口：插件管理 → 已安装 → 本包 → 行"配置"。SettingsFormModel+Switch 模式仿 dsh-ciri；`@deepseek-ai/dsh-client-ui-primitives`/`dsh-client-store` 是前端 ModuleLoader 运行时 external（package.json `dsh.client.external` + tsdown neverBundle + vitest alias 桩）；`dsh.client.immediately: true` 保证插件管理页打开时槽位已注册。
+- **设置页（客户端）**：`src/client/settings-card.tsx` 注册 `plugins.item` 槽，入口为插件 → 内置插件配置 → 任务编排。设置命名空间为 `may-dsh-orchestrator`，模块与默认模型、通知各用独立的表单提交。`@deepseek-ai/dsh-client-ui-primitives` 和 `dsh-client-store` 由 ModuleLoader 提供，`dsh.client.immediately: true` 保证插件管理页打开时槽位已注册。
 - 状态修改走 `service.serialize()` 串行链。改单依次写入后继 Task、旧 Task 和 Conversation 的 `activeTaskId`，随后撤销旧执行并注入新需求。可恢复写入失败时补偿已写的 Task。三笔写入分属不同记录，进程崩溃由启动恢复处理。
 
 ### Worker 会话生命周期（根会话，0.3.2 起）
@@ -116,8 +116,10 @@ npm pack --pack-destination dist      # 产物 dist/cmjt-dsh-orchestrator-<versi
 - `orchestrator_dispatch.type` 新建省略默认为 common，复用省略沿用持久绑定。domain v3 的 `mode: general` 或缺字段记录归一到 common。保留未知类型用于历史读取和恢复诊断。
 - `agentPresets.mount` 和 header 取同一个持久 preset。专用 Worker 使用自己的 persona、模型和权限。已装配的 header 和 live preset 均需匹配。Jev 后续可在 Lead 的真人消息首次推理前复用 `conversationCandidates`。
 - 冷恢复先校验持久绑定。有效绑定即使暂时停用也照常恢复历史任务，重新启用同一预设后可复用原会话。实际派发仍要求目录项启用、宿主预设可用。
+- 专用预设可调用宿主服务校验当前派发消息、工作区和实际解析出的受管上报工具。专用 Worker 没有模型选择时沿用 Lead 当前模型。
 - RC1 在 inbox claim 后解析工具 `when`，随后写入实际进入的消息并调用模型。专项使用说明作为独立运行时提示词，由当步实际可用的工具生成。工具或提示词变化时启动新的模型请求序列，并移除历史上下文中失效的专项说明。执行入口重验实际消息、轮次、根调用和原生 token。`task_todo` 在 common 的受管轮次默认启用，专用条目用 `taskTodo: true` 开启。Lead 每次推理前从宿主读取可派发的预设目录。
 - Lead 和 common 使用 Core `request_user_input`。专用 Worker 可直接调用 Core `ask`。Core 待答和结果引用均以宿主确认的工具与受管执行归属为准。
+- 通用执行在独立及受管轮次都装配 Core 的 `genui`、`create_ui` 和 `request_user_input`。预设内原生 `skill` 使用隔离后的 Skill 注册表。专用预设自管 Skill 时，由其装配 GenUI。
 
 ### 工具权限
 
@@ -125,14 +127,14 @@ npm pack --pack-destination dist      # 产物 dist/cmjt-dsh-orchestrator-<versi
 - `orchestrator_dispatch` 和 `orchestrator_get` 校验当前实际挂载的主控根预设。切出主控时卸载 Lead 注册和继承策略，旧工具引用在执行时也会拒绝。
 - 策略装配：先关推理闸门并装空 allow，再清理旧注册；有界重试安装新 allow 后释放临时掩码。必需首方工具缺失不能静默求交：日志说明后退化 allow:[]（仅自身路由/提问）；空 allow 失败阻止请求。Lead 不监听 tools/change；重装按会话串行，agent 退出及插件卸载清理注册。
 - complete 只取代普通 section；optional context 被抑制、required context（含 cwd）保留。第三方直接改消息或在 agent 自身 scope 注册工具仍不受继承掩码控制；不修改第三方 bundle，不宣称完整隔离。
-- Worker：按 `isWorkerToolForbidden`（worker-policy.ts）枚举工具并 `scoped.tools.restrict({ deny })`，并用 `guard` 拦截作用域内同名工具。编排/派生类禁止项见 `workerForbiddenPatterns`（workflow/ralph/orchestrator），直接向用户提问类见 `workerQuestionPatterns`（旧 ask_user 系，命中时引导使用 Core request_user_input）；新增"禁止类"工具只改这两张表。子智能体工具由 Worker 预设的 delegation 组显式组合（与平台 standard 预设同款，spawn/fork 后端驻留宿主平面）。
-- 不要用白名单限制 Worker；仅禁止上述类别，用户后装工具（MCP/浏览器/技能）默认可用。
+- 通用执行：`capabilities.ts` 同时定义内置工具挂载和默认白名单。`workerModules` 是设置页可编辑的 volatile 配置，按模块 ID 保存。启用模块的工具、Skill 按精确名称合并。模型工具清单、继承掩码和执行守卫共享该策略，受管任务工具额外验证定义归属。预设切换、后装工具及配置变更均需回归。
+- 通用执行使用完整独立 persona，`workers/common-policy.ts` 保留获准的运行时上下文并撤回失效的历史 Skill 指令。`workers/preset-runtime.ts` 装配原生执行器和过滤后的 Skill 服务。`workers/standard-capabilities.ts` 保存预设作用域键用于同步配置更新，工具准入与执行核对当前来源，已打开的 Worker 不长期持有 Standard 预设。专用 Worker 沿用自身工具策略及 `worker-policy.ts` 的编排与旧问答限制。
 - orchestrator 不再捆绑 BrowserSkill、Computer Use 或 QQ 邮箱，Lead 也不保留对应的工具名/前缀遮蔽与 QQ 邮箱提示段抑制。不维护宿主全量工具基线或陌生名称告警；新增允许能力只改能力表并验证真实插件注册。
 - 会话权限：common Worker 在 configureWorker 时切 `danger-full-access`（沙箱全开放+审批 never）：后台无人值守，默认 workspace-write+ask 会把敏感操作永远卡在审批上；Lead 保持默认。**注意**：cordis 4 的 context proxy 对未 inject 的服务属性访问直接抛错（cannot get property without inject），permissionPresets/schedule 这类不在 static inject 里的可选服务必须用 `ctx.get(name)` 访问，否则 silently 失效（权限切换曾因此从未生效，定时标记同步同因）。
 
 ### 定时任务
 
-- Worker 预设挂载 `dsh-tool-schedule`（schedule_create/list/update/delete）；提醒绑定 Worker 会话，到点作为新消息发回该会话。
+- Worker 预设挂载 `dsh-tool-schedule`（`schedule_list`、`schedule_view`、`schedule_create`、`schedule_edit`）。提醒绑定 Worker 会话，到点作为新消息发回该会话。
 - Host 在当前真实轮次内配对原生 `schedule_create` 的调用和结果，派发时关联绑定 Task，定时轮次只在来源可唯一定位时关联。保留 `scheduleIds` 和历史 `lastScheduleId` 读取。
 - 定时轮次在 Worker 会话执行和反馈。单条与批量日程都不生成新的 Task 结算。创建定时任务的派发轮次仍应提交自己的终态。
 - `schedule/changed` 和 Worker `turn/end` 触发活动日程核对（500ms 防抖）。Conversation 依据会话原生活动日程，Task 依据自身关联 ID 与活动 ID 的交集，投影 `hasActiveSchedule`。
@@ -165,13 +167,12 @@ Lead 派发的 `task_running`、`task_completed`、`task_failed` 共用受管轮
 - 双向知情通道：新任务投递附"会话日程现状"（todoStatusSection，pending 全列+用户已勾的防重复代办），task_todo 与状态上报的返回值都带 `todos` 投影（id/title/status/priority，todoProjection）。用户在看板画勾走 setScheduleStatus RPC（Host 持久化+看板刷新，Worker 不实时通知，靠上述两个通道知情）。
 - 用户日程（v2 独立表 schedules，主会话 scope；v0.3.17 起 conv.todos 字段删除、旧残留数据直接丢弃）：ScheduleRecord{id/title/startAt/endAt/remindAt/priority/links/attachments/contacts/location/remark/status: pending|done|cancelled/completedBy: user|worker + parentSessionId/conversationId 归属回链}，Worker 用 task_todo 的 create 提出、update 标 done 或 cancelled 作废；用户在任务看板画勾/取消走 `setScheduleStatus` RPC（仅 pending/done）；日程框在"工作区"行上方，折叠也显示，cancelled 灰显划线带"已作废"胶囊且不可勾。派发与改单注入末尾附 `todoStatusSection`（会话日程现状：pending 全列含 id，用户自己勾掉的标注"不要重复代办"，cancelled 不提）。看板双页签：会话（会话页）+ 日程（FullCalendar Breezy 月历：周一起始、P0–P3 色条、跨天连续与跨周续接、过期未完成置顶；无 startAt 的待办进入底部“未安排”分组，优先级优先、同级近期创建在前）；停留在日程页时任务更新会在会话页签显示未读点（颜色跟最新任务状态），切回即清除。Lead 把日程转述给用户；用户让代办/修改时复用原 conversationId，只提供日程 id、变更需求与验收结果，具体维护方式由 Worker 自主决定。校验失败报错带全量路径（如 create[0].title: …），模型可一轮自愈。
 - ScheduleRecord 还包含 allDay（默认 false）。缺少 startAt 的日程只在会话页显示；两页共用 ScheduleList，均展示 P0–P3 胶囊。更新全天纯日期时显式提供 allDay=true 与 startAt，未提供 allDay 的时间输入按普通带时刻语义解析。
-- common Worker 会话在 configureWorker 时切到 `danger-full-access` 权限预设（permissionPresets.set，沙箱全开放+审批 never）：后台无人值守，默认 workspace-write+ask 会把敏感操作卡在审批上。Lead 保持默认。
 - todo_write 是内部步骤清单：Host 监听 `todo/write` 事件，350ms 防抖写入 `task.progressSteps` 驱动看板；Worker 无需为 todo 调状态上报，todo 全完成不等于任务完成。
 
 ### 存储与兼容性
 
 - **0.3.19 破坏性变更**：Task 顶层保存 result/artifacts/card/error/reasonCode，删除 report/fail。domain v3 不接纳旧域，已删除 migrateRecord 与 compatibleVersions；不要静默丢字段、搬旧包裹数据或修改旧域版本戳。升级前备份旧域，并停用旧 Worker 绑定的宿主定时任务；新建 Lead/Worker 会话。
-- `snapshotResultSchema` 与持久化 schema 同源，`hasActiveSchedule` 由 snapshot 投影。Orchestrator 的 RPC 是 `snapshot` 与 `setScheduleStatus`，问答和媒体由 Core 提供。
+- `snapshotResultSchema` 与持久化 schema 同源，`hasActiveSchedule` 由 snapshot 投影。看板使用 `snapshot` 与 `setScheduleStatus`，设置使用 `checkWorkerTools` 检查通用预设可见的工具注册。问答和媒体由 Core 提供。
 - 日程由 planScheduleChanges 整批校验后写入，成功后广播一次变更；只保证校验失败零写入，不承诺 I/O 失败的跨记录原子性。
 - 存储仍位于 ~/.dsh/storages/orchestrator/（domain v3，per-record，conversations/tasks/schedules）；旧 orchestrator.json 同样需要备份移出。详见 docs/board-api.md 与 docs/milestones/0.3.19.md。
 - 子会话 transcript：`~/.dsh/sessions/<workspace-encoded>/<childSessionId>/session.v4.jsonl.zstd`，用 `zstd -dc` 解压排查真实轮次；`turn/end` 的 reason 是判断手动停止/改单的依据。

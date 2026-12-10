@@ -1,4 +1,4 @@
-# dsh-orchestrator 任务看板数据接口（v0.3.25-alpha.9）
+# dsh-orchestrator 任务看板数据接口（v0.3.25-alpha.15）
 
 > 面向下游（移动端 App）开发者。本文档描述 DSH Orchestrator 插件在 DSH Web（默认 `http://127.0.0.1:3080`）中暴露的任务看板数据结构、状态定义、同步机制与展示建议。
 > 当前完整契约与字段变更均在本文；历史发布记录仅供追溯。
@@ -8,23 +8,7 @@
 2. 原 `task_update` 拆为四个状态上报工具，用户日程由独立工具维护。
 3. domain v3 从新的存储域启动。升级前备份 v1/v2 存储并停用旧 Worker 定时任务。
 
-**v0.3.25-alpha.1** 使用 Interaction Core 0.1.5。新任务的待答由 `pendingRequests` 投影，展示由 `uiRef` 引用。Conversation 保存 Worker `type` 与 `preset`，domain v3 的旧 `general` 和缺类型记录按 `common` 读取。历史问题、答案和卡片仍可读取。
-
-**v0.3.25-alpha.2** 移除自动加载的个人记忆插件和 Lead 记忆门控。看板接口与任务存储契约沿用 alpha.1。
-
-**v0.3.25-alpha.3** 使用 Interaction Core 0.1.6 的弹框和问答卡动效，修复并发推理时 Lead 派发成功却显示本轮失败的问题。看板接口和存储契约沿用 alpha.2。
-
-**v0.3.25-alpha.4** 新问题自动展开任务看板。从看板点击待答入口后才会打开答题框。看板接口和存储契约沿用 alpha.3。
-
-**v0.3.25-alpha.5** 使用 Interaction Core 0.1.7 的深色配色和退场动画。侧栏回答完成后，弹框在退出动画结束时卸载。看板接口和存储契约沿用 alpha.4。
-
-**v0.3.25-alpha.6** 使用 Interaction Core 0.1.8。专项工具和使用说明按受管轮次挂载。看板接口和存储契约沿用 alpha.5。
-
-**v0.3.25-alpha.7** 保留临时停用类型的 Worker 会话绑定，重新启用同一预设后可继续派发。看板字段和存储格式沿用 alpha.6。
-
-**v0.3.25-alpha.8** 按 Worker 当前可用的专项工具注入独立提示词。失效的专项提示词从后续模型输入移除。看板字段和存储格式沿用 alpha.7。
-
-**v0.3.25-alpha.9** 仅在当前主控根预设开放派发与路由查询工具。切换到其他预设会卸载主控工具及策略。看板接口和存储格式沿用 alpha.8。
+本版使用 Interaction Core 0.1.8。新任务通过 `pendingRequests` 投影待答，通过 `uiRef` 引用展示。Conversation 保存 Worker 类型和预设，domain v3 的旧 `general` 与缺类型记录按 `common` 读取。各 Alpha 的部署、验证与回滚信息见 [接入记录](milestones/interaction-core-alpha.md)。
 
 ## 1. 接入方式
 
@@ -58,6 +42,8 @@
 作答和媒体由 Core 的 `dshInteraction` 远程服务提供。以 `Conversation.childSessionId` 与 `Task.pendingRequests[].requestId` 订阅共享请求，提交时携带当前 `revision`。Core 仲裁首份有效答复，关闭视图不会取消等待。
 
 上述 RPC 在 Web Remote 客户端另包一层传输结果：成功为 `{ok:true,value:<响应>}`，传输失败为 `{ok:false,error:{message?:string}}`；不要把传输层 `ok` 与方法自身的 `ok` 混淆。
+
+设置页通过 `orchestrator/checkWorkerTools` 检查扩展模块。请求为 `{ tools: string[] }`，响应为 `{ missing: string[] }`。检查计入本插件挂载的 Core 工具、通用执行可见的注册和标准模式中可独立调用的工具。标准模式的轮次专属工具和仅在单个会话内注册的工具不会通过。
 
 ### 1.3 变更通知
 
@@ -143,6 +129,8 @@ Worker 使用 Core 的 `request_user_input` 或业务 `ask`。看板在 Worker �
 Lead 自己的通用提问仅显示在 Lead 会话。Core 处理等待、作答、媒体与撤销，停止和改单时未回答的请求失效。重启后的历史交互只读。
 
 `uiRef` 由 Worker 执行中的 `create_ui` 创建。Orchestrator 验证归属后在终态保存引用，向 Lead 投递前授予指定展示和必要素材的只读访问。看板只读展示旧任务的题干、选项、答复及素材名称。旧相对路径缺少已归档的 Core 媒体授权，历史看板仅展示素材名称。只有旧 `card` 的待投递任务会把正文与制品回投给 Lead，卡片仍可通过看板回看。
+
+Worker 需要交付卡片时填写 `task_completed.uiRef`。若把完整的 `dsh-ui` 引用围栏写进 `result`，Host 会提取单个引用并按同一规则验证归属。重复的同一围栏会合并，出现不同引用时由 Worker 明确选择一张再提交。
 
 ## 5. Schedule（用户日程）
 

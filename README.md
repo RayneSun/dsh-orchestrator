@@ -2,12 +2,14 @@
 
 DSH 主控助理编排插件，也是一个开箱即用的个人助理能力包。Lead 主会话只负责理解需求、维护路由卡、派发任务和转述结果；持久子会话保存完整执行上下文，每次派发对应一条 TaskRun。
 
-当前版本 **0.3.25-alpha.9**，包名为 **`@cmjt/dsh-orchestrator`**。与 `dsh-interaction-core@0.1.8` 成对部署。现有 domain v3 的会话、任务和日程继续读取，旧问题与卡片按只读历史展示。[完整接口](docs/board-api.md)
+当前版本 **0.3.25-alpha.15**，包名为 **`@cmjt/dsh-orchestrator`**。与 `dsh-interaction-core@0.1.8` 成对部署。现有 domain v3 的会话、任务和日程继续读取，旧问题与卡片按只读历史展示。[完整接口](docs/board-api.md)
 
 ## 预设
 
 - `may-orchestrator-lead` 使用固定继承工具 allowlist，自身安装 `orchestrator_dispatch`、`orchestrator_get` 和 Core 的 `request_user_input`。派发与路由查询仅在当前主控根预设可用，切换预设后自动撤销。文档修改、命令和技能使用交给 Worker。
 - `may-orchestrator-worker` 是与主会话同级的根会话，保留原生日程、工作区工具、子智能体和后台任务。通用提问使用 Core `request_user_input`，专用业务工具可直接调用 Core `ask`。
+
+内置及目录登记的 Worker 预设在独立使用和受管派发时装配 Core `create_ui`，通过 `skill` 加载同一份 `genui` 说明。当前 Core 提供的「生成式 UI」一节随工具和 Skill 一起生效，并在能力撤回时从后续推理移除。使用独立技能目录的预设自行装配 GenUI，同时管理自己的工具白名单。
 
 每次派发传递用户需求和验收点。独立工作区由运行时绑定。下列专项工具仅向 Lead 派发的受管轮次开放。
 
@@ -40,19 +42,29 @@ Web 部署使用以下能力：
 
 专项工具和单独的使用提示词随可信的 Lead 派发轮次一起开放。提示词逐项对应当前可用工具，轮次切换时移除失效的提示词。独立会话、手工追加和原生定时触发按 Worker 预设直接运行。Lead 在每次推理前刷新宿主当前可用的预设目录。
 
+## 通用执行能力模块
+
+「通用执行」采用固定的内置工具白名单，包含文件、命令、联网、后台任务、子智能体、原生日程，以及 Core 的 `request_user_input`、`create_ui` 和 `genui` Skill。想在通用执行里使用已安装插件或工作区里的额外工具和 Skill，可在「插件 → 内置插件配置 → 任务编排 → 通用执行能力模块」添加模块。
+
+每个模块有唯一 ID、描述、工具名单、Skill 名单和启用开关。名单用换行或逗号分隔。编辑已有模块时会带出已保存的内容，点击本区的「保存模块」提交修改。保存后，所有启用模块的名单取并集，已有通用执行会话从后续推理采用新配置。关闭模块并保存会撤回它独有的工具和 Skill，并从该会话的模型上下文移除已停用的 Skill 指令。专用工作流预设由自己的能力策略管理。
+
+「保存模块」单独提交模块，默认模型和结果通知使用下方的「保存」。启用模块时检查工具来源，保存已启用的模块时只检查新增工具。缺失项会列在设置页，并保留草稿供修改。Skill 按当前工作区和预设可用的目录解析。
+
+例如，PPT 插件将 `create_ppt_project` 和 `export_deck` 注册到标准模式后，可在 `ppt-workflow` 模块按需填写这些工具和配套 Skill，无需在通用执行预设重复声明。仅在 PPT 专用预设中注册的现有工具仍由该预设使用。依赖标准模式自身轮次条件的工具需要插件提供适用于 Worker 的入口。
+
 ## 工作方式
 
 - Lead 的 required runtime context 中提供实时 roster 与 Worker 类型和能力索引；固定系统提示不随工作流状态变化。roster 包含 conversationId、类型、状态和创建/更新时间，按“一事一会”拆分与对号：同一事项的追问、改单、继续推进复用原 Conversation；只是“同类”的两件事（两个不同提醒、两次不同购物、两个不相关查询）分别新建子会话。用户指代的历史任务（如“上周那个”）按主题与时间对号。
 - `orchestrator_dispatch` 新建 Conversation，或向已有持久子会话排队新 TaskRun。改动活动任务时，Host 串行记录旧任务中断和新任务绑定，撤销旧执行，再把新需求排入同一个子会话。
 - 用户在子会话中手动停止执行时，活动任务进入 `interrupted`（非失败），工作流回到 idle，并向主会话投递中断通知：Lead 据此简短告知用户并询问继续、改需求还是放弃，答复仍复用同一工作流。
-- Worker 保留完整执行预设（含 present/goal）、AGENTS、技能和既有工具 deny；继续遮蔽现有几段与执行无关的全局说明。
+- 通用执行使用完整的独立提示词，保留 AGENTS、工作目录与会话权限等内置上下文。扩展工作流说明随获准的 Skill 加载。
 - Lead 派发的 Worker 通过 Core 提问时，原工具步骤与看板共用同一个请求。首份有效答案恢复原调用，看板只关闭该请求的弹框。Lead 自己的提问在 Lead 会话显示。
 - Worker 多步骤任务继续使用内置 `todo_write`；Host 监听子会话的 `todo/write` 事件（约 350ms 合并）并自动同步到 TaskRun 的步骤进度，任务看板会实时显示 `✓/▶/○` 与 `已完成/总数`。Worker 不需要为每个 todo 变化调用状态上报，todo 全完成也不会自动结束任务，终态仍以 `task_completed`/`task_failed` 为准。
 - 新建 Worker 会在当前主工作区下获得独立工作目录：派发时必须提供 `workspaceName`（英文小写短横线 slug，如 `daily-news`，正则 `^[a-z0-9][a-z0-9-]{0,79}$`；同名冲突自动递增 `-2`、`-3`）。复用已有子会话时继续使用原目录，无需再传。
 - `dispatch` 一律后台派发，不阻塞主对话；需要了解进展时由 Lead 主动调用 `orchestrator_get` 查询。静默后台任务可设 `silent: true`：终态（含失败）完全不向主会话投递，Lead 不跟进，看板仍显示状态并带“静默”徽标。
 - 完成、失败或被用户手动停止后通过持久 outbox 唤醒 Lead；`input_required` 由看板 + 子会话双入口问题卡承载，不唤醒主会话；改单接管和普通重启中断的旧任务不产生通知。
-- **Worker 默认模型（设置页）**：在上述行“配置”中可从 DSH 实时模型目录选择 provider/model ID 与推理强度；默认留空并继承主会话。仅适用于内置 common；已有 common 保持原模型，目录明确标记原模型失效时才按“默认设置 → Lead 当前选择 → 全局默认”重选，不重建会话。
-- **终态投递开关（设置页）**：插件管理 → 已安装 → `@cmjt/dsh-orchestrator` → 行“配置”，可按状态（completed / failed / interrupted）勾选是否向主会话投递终态消息；默认全部开启。input_required 不参与投递（问题卡只在看板 + 子会话渲染）。改动即时生效。投递只决定“消息是否唤醒主会话回应”：上报的状态与进展总是持久化，roster 与看板照常实时更新——这与 `silent` 的分界一致（silent 是整个会话不投，开关是按状态不投）。关闭期间产生的终态不补投。
+- **Worker 默认模型（设置页）**：在「任务编排」中可从 DSH 实时模型目录选择 provider/model ID 与推理强度；默认留空并继承主会话。仅适用于内置 common；已有 common 保持原模型，目录明确标记原模型失效时才按“默认设置 → Lead 当前选择 → 全局默认”重选，不重建会话。
+- **终态投递开关（设置页）**：插件 → 内置插件配置 → 任务编排，可按状态（completed / failed / interrupted）勾选是否向主会话投递终态消息；默认全部开启。input_required 不参与投递（问题卡只在看板 + 子会话渲染）。改动即时生效。投递只决定“消息是否唤醒主会话回应”：上报的状态与进展总是持久化，roster 与看板照常实时更新——这与 `silent` 的分界一致（silent 是整个会话不投，开关是按状态不投）。关闭期间产生的终态不补投。
 - Lead 依据 Worker 的 `task.result` 转述结果，保留包含 `uiRef` 的围栏。`task.artifacts` 路径自动带工作区前缀，供 `present` 交付制品。
 - 原生定时任务仍由 Worker 的 schedule 工具创建和触发。Host 将派发中创建的 schedule 关联到本次 Task，定时轮次衍生的 schedule 只关联可唯一定位的来源 Task。定时触发独立执行，并在 Worker 会话报告结果。原生活动 schedule 仍驱动任务和会话的时钟徽标。
 - 等待用户作答期间，手动停止、改单、工具取消和服务卸载会清理等待；已取消请求晚到的答案不会答入后续提问。
@@ -78,7 +90,7 @@ Web 部署使用以下能力：
 
 ```sh
 dsh plugin --profile web add /absolute/path/to/dsh-interaction-core-0.1.8.tgz
-dsh plugin --profile web add /absolute/path/to/cmjt-dsh-orchestrator-0.3.25-alpha.9.tgz
+dsh plugin --profile web add /absolute/path/to/cmjt-dsh-orchestrator-0.3.25-alpha.15.tgz
 ```
 
 重新生成分发包：
@@ -105,7 +117,7 @@ pnpm pack:dry
 
 ```sh
 dsh plugin --profile web remove @cmjt/dsh-orchestrator
-dsh plugin --profile web add /absolute/path/to/cmjt-dsh-orchestrator-0.3.25-alpha.9.tgz
+dsh plugin --profile web add /absolute/path/to/cmjt-dsh-orchestrator-0.3.25-alpha.15.tgz
 ```
 
 移除：

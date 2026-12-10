@@ -32,12 +32,18 @@ async function fixture() {
   const service = Object.create(OrchestratorService.prototype)
   Object.assign(service, {
     installed: new Map(), todoTimers: new Map(), pendingTodoSteps: new Map(),
-    workerCapabilities: { tools: [], skills: [] },
     workerCatalog: new WorkerCatalog(),
     conversations: () => new Map(),
     hostCtx: {
       get: (name: string) => name === 'dshMasterInteraction' ? interactionFixture().core : surface.ctx.get(name),
-      agentPresets: { list: async () => [{ id: WORKER_PRESET }], composedPreset: () => LEAD_PRESET },
+      agentPresets: {
+        list: async () => [{ id: WORKER_PRESET }],
+        composedPreset: () => LEAD_PRESET,
+        async acquireScope(id: string) {
+          if (id !== WORKER_PRESET) throw new Error('未加载标准模式')
+          return { key: {}, [Symbol.asyncDispose]: async () => {} }
+        },
+      },
       on: surface.ctx.on.bind(surface.ctx), logger: { warn: vi.fn() },
     },
   })
@@ -93,7 +99,7 @@ describe('真实 rc.1 Lead 装配', () => {
 
   it('只暴露固定继承工具与自身编排/提问，晚注册普通工具仍默认隐藏', async () => {
     const f = await fixture()
-    await f.service.configureLead(f.agent)
+    await f.service.configurePreset(f.agent)
     const expected = [...leadToolAllowList(), 'orchestrator_dispatch', 'orchestrator_get', 'request_user_input'].sort()
     expect(f.names()).toEqual(expected)
     f.register('third_party_future_tool')
@@ -112,7 +118,7 @@ describe('真实 rc.1 Lead 装配', () => {
     f.ctx.systemPrompt.context({ name: 'harness:source', order: 100, text: '可选宿主源码' })
     f.ctx.systemPrompt.context({ name: 'cwd', order: 1, text: '/workspace', required: true })
     f.ctx.systemPrompt.context({ name: 'third-party-required', order: 2, text: '第三方必需事实', required: true })
-    await f.service.configureLead(f.agent)
+    await f.service.configurePreset(f.agent)
     const assembly = await f.ctx.systemPrompt.assemble({ scope: f.agent })
     expect(assembly.sections).toHaveLength(1)
     expect(renderPrompt(assembly)).toBe(LEAD_PROMPT)
@@ -126,7 +132,7 @@ describe('真实 rc.1 Lead 装配', () => {
     const presets = [{ id: WORKER_PRESET }]
     f.service.workerCatalog = new WorkerCatalog([{ type: 'design', preset: 'design-agent' }])
     f.service.hostCtx.agentPresets.list = async () => presets
-    await f.service.configureLead(f.agent)
+    await f.service.configurePreset(f.agent)
     const signal = AbortSignal.timeout(5000)
     const currentPrompt = async () => {
       const context = { scope: f.agent }
@@ -148,14 +154,15 @@ describe('真实 rc.1 Lead 装配', () => {
 
   it('重装只保留一组注册，空掩码覆盖 teardown 窗口，卸载释放所有策略', async () => {
     const f = await fixture()
-    await f.service.configureLead(f.agent)
+    await f.service.configurePreset(f.agent)
     const before = f.names()
     const reset = f.service.resetInstalled.bind(f.service)
     f.service.resetInstalled = async (id: string) => {
-      await reset(id)
+      const teardown = reset(id)
       expect(f.names()).toEqual([])
+      await teardown
     }
-    await f.service.configureLead(f.agent)
+    await f.service.configurePreset(f.agent)
     expect(f.names()).toEqual(before)
     f.service.resetInstalled = reset
     await reset('lead')
@@ -165,9 +172,9 @@ describe('真实 rc.1 Lead 装配', () => {
 
   it('并发 configure 串行重装，不重复注册或遗留空掩码', async () => {
     const f = await fixture()
-    await Promise.all([f.service.configureLead(f.agent), f.service.configureLead(f.agent)])
+    await Promise.all([f.service.configurePreset(f.agent), f.service.configurePreset(f.agent)])
     expect(f.names()).toEqual([...leadToolAllowList(), 'orchestrator_dispatch', 'orchestrator_get', 'request_user_input'].sort())
-    expect(f.service.leadConfigurations.size).toBe(0)
+    expect(f.service.presetConfigurations.size).toBe(0)
   })
 
   it('切出主控时取消派发和路由工具，旧工具引用也不能执行，切回后恢复', async () => {
@@ -196,7 +203,7 @@ describe('真实 rc.1 Lead 装配', () => {
     const f = await fixture()
     f.register('memory_search')
     f.register('memory_read')
-    await f.service.configureLead(f.agent)
+    await f.service.configurePreset(f.agent)
     expect(f.names()).not.toContain('memory_search')
     expect(f.names()).not.toContain('memory_read')
     expect(f.names()).toContain('read')
@@ -228,6 +235,52 @@ describe('真实 rc.1 Lead 装配', () => {
     const agent = { ctx: { tools: { restrict: () => { throw new Error('registry unavailable') } } } }
     await expect(installLeadToolPolicy(agent as any, vi.fn())).rejects.toThrow('registry unavailable')
   })
+})
+
+it('专用 Worker 获得 Core 的 create_ui 和 genui 技能，沿用已有的 skill 工具', async () => {
+  const removeSkill = vi.fn()
+  const registerSkill = vi.fn(() => removeSkill)
+  const f = await agentSurface({ skills: { register: registerSkill } })
+  cleanup.push(f.dispose)
+  const { core } = interactionFixture()
+  let preset = 'design-agent'
+  const service = Object.assign(Object.create(OrchestratorService.prototype), {
+    installed: new Map(), todoTimers: new Map(), pendingTodoSteps: new Map(),
+    workerCatalog: new WorkerCatalog([{ type: 'test-design', preset: 'design-agent' }]),
+    conversationByChild: () => undefined,
+    hostCtx: {
+      agentPresets: { composedPreset: () => preset, serviceFor: vi.fn() },
+      get: (name: string) => name === 'dshMasterInteraction' ? core : f.ctx.get(name),
+    },
+  })
+
+  await service.configureAgent(f.agent)
+  expect(f.names()).toEqual(['create_ui', 'skill'])
+  expect(registerSkill).toHaveBeenCalledWith({ ...core.genui, provider: 'dsh-orchestrator' })
+  const { results } = await f.ctx.tools.execute({
+    agent: f.agent, signal: AbortSignal.timeout(5000),
+    calls: [{ type: 'tool-call', id: 'genui-skill' as ToolCallId, name: 'skill', arguments: '{"name":"genui"}' }],
+  })
+  expect(results[0].result).toMatchObject({ isError: false, value: core.genui.content })
+
+  await service.resetInstalled(f.agent.session.id)
+  f.register('skill', f.presetScope.ctx)
+  const nativeSkill = f.ctx.tools.get('skill', f.agent)
+  preset = 'design-agent'
+  await service.configureAgent(f.agent)
+  expect(f.ctx.tools.get('skill', f.agent)).toBe(nativeSkill)
+  expect(f.names()).toEqual(['create_ui', 'skill'])
+  expect(registerSkill).toHaveBeenCalledTimes(2)
+
+  service.hostCtx.agentPresets.serviceFor.mockReturnValue({ list: async () => [] })
+  await service.configureAgent(f.agent)
+  expect(f.names()).toEqual(['skill'])
+  expect(registerSkill).toHaveBeenCalledTimes(2)
+
+  preset = 'standard'
+  await service.configureAgent(f.agent)
+  expect(f.names()).toEqual(['skill'])
+  expect(removeSkill).toHaveBeenCalledTimes(2)
 })
 
 it('Worker 动态 deny 仍隐藏禁止类别，后装普通工具默认开放，卸载清理监听', async () => {
@@ -395,6 +448,7 @@ it('RC1 只在 Lead 派发轮次开放专项工具，专用 Worker 沿用自身�
   Object.assign(f.agent.session.header, { agentPreset: composed })
   await service.configureWorker(f.agent)
   expect(set).toHaveBeenCalledTimes(1)
+  expect(f.names()).toEqual(expect.arrayContaining(['create_ui', 'skill']))
   f.agent.ctx.systemPrompt.section({ name: 'test-design-persona', order: 0, text: '专用设计 persona', complete: true })
   const tracker = service.workerExecutions.get('lead')
   let previousTools: ReturnType<typeof f.ctx.tools.schemas> = []
