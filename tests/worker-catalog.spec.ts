@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { LEAD_PRESET, WorkerCatalog, WORKER_PRESET } from '../src/workers/catalog.ts'
 import { conversationSchema, createConversation, dispatchInputSchema } from '../src/types.ts'
 import { buildPresetDefinitions } from '../src/presets.ts'
-import { renderWorkerCapabilityIndex } from '../src/messages.ts'
+import { renderWorkerCapabilities } from '../src/messages.ts'
 import { OrchestratorService } from '../src/service.ts'
 
 const conversation = () => createConversation({ id: 'conv', parentSessionId: 'lead', childSessionId: 'worker', title: '测试' })
@@ -38,7 +38,7 @@ describe('Worker 目录', () => {
     }
     const available = await catalog.available(async () => presets)
     expect(available.map(item => item.type)).toEqual(['common', 'test-design'])
-    expect(renderWorkerCapabilityIndex({ tools: [], skills: [] }, available)).toContain('test-design（测试设计）')
+    expect(renderWorkerCapabilities([], available)).toContain('test-design（测试设计）')
     expect(await catalog.resolve(load)).toEqual({ type: 'common', preset: WORKER_PRESET, taskTodo: true })
     expect(await catalog.resolve(load, 'test-design')).toEqual({ type: 'test-design', preset: 'design-agent', taskTodo: false })
     await expect(catalog.resolve(load, 'missing')).rejects.toThrow('preset not found')

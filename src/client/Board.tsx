@@ -7,13 +7,13 @@ import { TaskBox, TagChip, ModelCredit, taskStatusLabels, shortTime, durationTex
 import { SchedulePane } from './schedule-pane.tsx'
 import { sortSchedules } from './schedule-ordering.ts'
 import { activeTaskStatuses } from '../types.ts'
-import { BOARD_REVEAL_EVENT } from './task-attention.ts'
+import { BOARD_REVEAL_EVENT, isDispatchedTask } from './task-attention.ts'
 
 import type { ConversationRecord, ScheduleSnapshot, Snapshot, TaskSnapshot } from '../types.ts'
 
 interface BoardProps {
   sessionId?: string
-  useTabInfo?: () => { tab: { navigation?: { params?: unknown } } }
+  useTabInfo?: () => { tab: { navigation?: { params?: unknown }; actions?: { close(): void } } }
   orchestrator: Omit<OrchestratorClient, 'snapshot'> & {
     snapshot(request: SnapshotRequest): Promise<{ ok: true; value: Snapshot } | { ok: false; error?: { message?: string } }>
   }
@@ -25,15 +25,6 @@ interface BoardProps {
   }
   uiWorkspace: any
   interaction: BoardInteractionClient
-}
-
-function tabSessionId(useTabInfo?: BoardProps['useTabInfo']): string | undefined {
-  try {
-    const params = useTabInfo?.().tab.navigation?.params as { sessionId?: string } | undefined
-    return typeof params?.sessionId === 'string' ? params.sessionId : undefined
-  } catch {
-    return undefined
-  }
 }
 
 const convStateLabels: Record<string, string> = {
@@ -48,12 +39,15 @@ function questionKey({ sessionId, requestId }: BoardQuestion): string {
 }
 
 export function Board({ sessionId: propSessionId, useTabInfo, ...props }: BoardProps): React.ReactElement {
-  const tabSession = tabSessionId(useTabInfo)
-  const sessionId = propSessionId ?? tabSession
-  return <SessionBoard key={sessionId} sessionId={sessionId} {...props} />
+  const tab = useTabInfo?.().tab
+  const params = tab?.navigation?.params as { sessionId?: unknown } | undefined
+  const sessionId = propSessionId ?? (typeof params?.sessionId === 'string' ? params.sessionId : undefined)
+  return <SessionBoard key={sessionId} sessionId={sessionId} closeTab={tab?.actions?.close} {...props} />
 }
 
-function SessionBoard({ sessionId, orchestrator, remoteEvents, uiWorkspace, interaction }: Omit<BoardProps, 'useTabInfo'>): React.ReactElement {
+function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorkspace, interaction }: Omit<BoardProps, 'useTabInfo'> & {
+  closeTab?: () => void
+}): React.ReactElement | null {
   const [snapshot, setSnapshot] = useState<Snapshot | undefined>()
   const requestSeq = useRef(0)
   // 用户手动折叠/展开覆盖默认行为；默认活动子会话展开、结束的折叠。
@@ -66,10 +60,17 @@ function SessionBoard({ sessionId, orchestrator, remoteEvents, uiWorkspace, inte
   const [questionDialog, setQuestionDialog] = useState<BoardQuestionDialog>()
   const questionDialogId = useRef(0)
   const lastSeenAt = useRef(Date.now())
+  const inactive = snapshot !== undefined && !snapshot.tasks.some(isDispatchedTask)
+
+  useEffect(() => {
+    if (inactive) closeTab?.()
+  }, [inactive, closeTab])
 
   useEffect(() => {
     const reveal = (event: Event) => {
-      if ((event as CustomEvent<string>).detail === sessionId) setTab('board')
+      if ((event as CustomEvent<string>).detail !== sessionId) return
+      lastSeenAt.current = Date.now()
+      setTab('board')
     }
     window.addEventListener(BOARD_REVEAL_EVENT, reveal)
     return () => window.removeEventListener(BOARD_REVEAL_EVENT, reveal)
@@ -200,6 +201,7 @@ function SessionBoard({ sessionId, orchestrator, remoteEvents, uiWorkspace, inte
       }} />
   </CardDialog>
 
+  if (inactive && closeTab) return null
   if (!sessionId || error || !snapshot) {
     return <div className="dsho-board">
       {dialog}

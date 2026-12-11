@@ -145,7 +145,7 @@ function TaskLine({ task, conv, nowMs, onOpenArtifact, interaction }: TaskLinePr
   const questionHistory = legacyQuestionCards(task.questions, task.answers)
     .map((spec, index) => <LegacyCardView key={`question-history-${index}`} spec={spec} />)
 
-  // 展开区内容按状态聚合：完整结果/失败原因、用户已回答、验收、制品、投递状态。
+  // 展开区内容按状态聚合：结果、失败原因、已回答问题、制品和投递状态。
   const detailSections: React.ReactElement[] = []
   if (result) detailSections.push(<div key="res" className="dsho-detailSec"><b>结果</b>：{result}</div>)
   detailSections.push(...questionHistory)
@@ -155,7 +155,6 @@ function TaskLine({ task, conv, nowMs, onOpenArtifact, interaction }: TaskLinePr
       {task.reasonCode && <>（<b>{blockReasonLabels[task.reasonCode] ?? task.reasonCode}</b> 阻碍，处理后可继续）</>}
     </div>)
   }
-  if (task.acceptanceCriteria) detailSections.push(<div key="ac" className="dsho-detailSec"><b>验收标准</b>：{task.acceptanceCriteria}</div>)
   if (artifacts.length > 0) detailSections.push(<div key="arts" className="dsho-detailSec">
     <b>制品</b>（点击打开）：
     <div className="dsho-arts">{artifacts.map(artifact => <button

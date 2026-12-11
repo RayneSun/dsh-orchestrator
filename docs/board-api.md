@@ -1,14 +1,8 @@
-# dsh-orchestrator 任务看板数据接口（v0.3.25-alpha.15）
+# dsh-orchestrator 任务看板数据接口（v0.3.25-alpha.21）
 
 > 面向下游（移动端 App）开发者。本文档描述 DSH Orchestrator 插件在 DSH Web（默认 `http://127.0.0.1:3080`）中暴露的任务看板数据结构、状态定义、同步机制与展示建议。
-> 当前完整契约与字段变更均在本文；历史发布记录仅供追溯。
 
-**⚠️ v0.3.18 → v0.3.19 破坏性变化（下游必读）**：
-1. `task.report` 中的 `result`、`artifacts`、`card` 和 `task.fail` 中的 `error`、`reasonCode` 移到 Task 顶层。
-2. 原 `task_update` 拆为四个状态上报工具，用户日程由独立工具维护。
-3. domain v3 从新的存储域启动。升级前备份 v1/v2 存储并停用旧 Worker 定时任务。
-
-本版使用 Interaction Core 0.1.8。新任务通过 `pendingRequests` 投影待答，通过 `uiRef` 引用展示。Conversation 保存 Worker 类型和预设，domain v3 的旧 `general` 与缺类型记录按 `common` 读取。各 Alpha 的部署、验证与回滚信息见 [接入记录](milestones/interaction-core-alpha.md)。
+任务通过 `pendingRequests` 投影待答，通过 `uiRef` 引用 Interaction Core 的展示。当前配套版本见 [部署与回滚](deployment.md)。
 
 ## 1. 接入方式
 
@@ -43,7 +37,7 @@
 
 上述 RPC 在 Web Remote 客户端另包一层传输结果：成功为 `{ok:true,value:<响应>}`，传输失败为 `{ok:false,error:{message?:string}}`；不要把传输层 `ok` 与方法自身的 `ok` 混淆。
 
-设置页通过 `orchestrator/checkWorkerTools` 检查扩展模块。请求为 `{ tools: string[] }`，响应为 `{ missing: string[] }`。检查计入本插件挂载的 Core 工具、通用执行可见的注册和标准模式中可独立调用的工具。标准模式的轮次专属工具和仅在单个会话内注册的工具不会通过。
+设置页通过 `orchestrator/capabilityCatalog({})` 读取 Standard 可共享的工具、Skill 和当前 profile 发现的随包模块。响应为 `{ tools: string[], skills: string[], modules: CapabilityModule[] }`。`modules` 包含通过校验的 YAML 模板，字段见[能力模块](capability-modules.md)。保存启用配套时，`orchestrator/checkWorkerTools` 接受 `{ tools: string[], target?: "lead" | "worker" }`，返回 `{ missing: string[] }`。省略 `target` 时检查通用执行。检查计入目标预设的内置能力及 Standard 中可独立调用的工具。Skill 是否可用取决于本次调用的工作区。
 
 ### 1.3 变更通知
 
@@ -63,7 +57,7 @@
 | title | string | 子会话标题（默认=首个任务主题，复用派发可同步更新） |
 | workspaceName | string? | 子工作区目录名（英文 slug，位于主工作区内） |
 | workspaceDir | string? | 子工作区绝对路径（移动端一般不展示） |
-| outline.summary | string | 最近 dispatch 主题链，Host 用 `'｜'` 拼接，最多保留 5 个；供 API 回溯，roster 不读取此字段，也不再由 Worker 上报。outline 仅剩此一个字段（v0.3.17 起大纲死字段 keyFacts/entities/tags/artifacts/openQuestions 删除） |
+| outline.summary | string | Host 用 `'｜'` 拼接最近的派发主题，最多保留 5 个，供 API 回溯 |
 | activeTaskId | string \| null | 当前进行中的任务 ID |
 | lastTaskId | string \| null | 最近一次任务 ID |
 | state | ConversationState | `provisioning / running / idle / input_required / failed`。活动任务有 Core 待答时保留 `activeTaskId` 并进入 `input_required`，最后一项待答结束后回 `running`。正常结算后回 `idle` |
@@ -74,6 +68,8 @@
 ### 2.1 模型派发协议（非看板 RPC）
 
 `orchestrator_dispatch` 可选 `type`。新建省略默认为 common，复用省略沿用持久绑定。Host 校验预设实际可用且与存量绑定匹配。派发成功返回 conversationId，`orchestrator_get` 投影会话类型。
+
+`prompt` 保留用户输入的措辞、限定条件和格式，只补充执行所需且已由对话或会话记录确认的信息。
 
 ## 3. Task（子任务 / TaskRun）
 
@@ -86,8 +82,7 @@ Task 是子会话内的一条工作记录（一次 dispatch 或改单）。
 | parentSessionId | string | 所属主会话 |
 | predecessorTaskId | string \| null | 前驱任务（改单/续派时指向被停止的旧任务，否则 null） |
 | subject | string | 任务主题（极简，约 10 字，移动端主展示文案） |
-| prompt | string | 派发指令原文（内部信息，App 一般不展示） |
-| acceptanceCriteria | string? | 验收标准 |
+| prompt | string | 派发内容原文（内部信息，App 一般不展示） |
 | status | TaskStatus | 任务状态，见 §6 |
 | header | string? | 极简状态标题（新上报输入限制 ≤8 字；存储读取不限制旧值长度；折叠态/手机端主展示） |
 | progressNote | string? | 一句话进展汇报（拟人风格，实时刷新） |
@@ -111,7 +106,7 @@ Task 是子会话内的一条工作记录（一次 dispatch 或改单）。
 | delivery | Delivery? | 终态投递回执，见 §9；silent 不产生 |
 | revision | number | 任务版本号，每次更新 +1 |
 | createdAt / updatedAt | string(ISO 8601) | 创建/更新时间 |
-| startedAt | string(ISO 8601)? | 第一次进入 running 的时间 |
+| startedAt | string(ISO 8601)? | 派发被接收后的任务启动时间 |
 | endedAt | string(ISO 8601)? | completed/failed/interrupted 的结束时间；input_required 等待期间不设置 |
 
 Host 配对原生 `schedule_create` 的调用与结果并更新 `scheduleIds`。派发使用绑定 Task，定时来源只在可以唯一定位时建立关联。原生定时轮次在 Worker 会话独立执行。
@@ -249,38 +244,10 @@ App 渲染建议：列表 + 勾（completed）/ 转（in_progress）/ 空（pend
 - 未安排：无 startAt 的待办集中在底部，按 P0→P3、同优先级 createdAt 由近及远排序；cancelled 不展示。
 - 两页共用日程行，均显示 P0–P3 优先级胶囊，点行展开详情（备注/链接/附件/联系人/地点胶囊）；月历与两页列表共用同一份 snapshot，用户勾选或 Worker 更新后统一刷新。
 
-## 11. 同步与兼容性注意
+## 11. 同步与存量兼容
 
-- snapshot 使用当前严格 schema；不做旧版本记录迁移。
-- **v0.3.25-alpha.1** 接入 Interaction Core。`answerTaskQuestions`、`questionRequests`、`answerDirectQuestion` 和旧媒体路由退役。Task 使用 `pendingRequests` 和 `uiRef`。旧答案中的标签继续按原样回看。
-
-- **v0.3.23 → v0.3.24**：Worker 的 `task_schedule` 更名 `task_todo`，无旧工具别名；其返回清单叫 `todos`。snapshot、存储表和看板 RPC 继续叫 `schedules`，下游无需调整字段名。
-- **v0.3.18 → v0.3.19（破坏性）**：
-  - `task.report` / `task.fail` 包裹层删除：`report.result / report.artifacts / report.card` → `task.result / task.artifacts / task.card`；`fail.error / fail.reasonCode` → `task.error / task.reasonCode`。
-  - Worker 协议：单工具 `task_update` 拆为四个状态工具；待办/日程由独立工具管理，状态上报不再携带 `schedules`。当时名为 `task_schedule`，后续更名见上方 v0.3.24 记录。
-  - domain v3 不接纳 v1/v2 数据，升级前备份并移出旧域；保留备份及原 DSH transcript，新版需新建会话。
-- **v0.3.17 → v0.3.18**：snapshot / RPC 和存储格式不变，无新增 status，无 schema 迁移。`Snapshot` 与 RPC 请求类型从原有 Zod schema 推导；`snapshotResultSchema` 移至 types.ts，remote.ts 保留重导出。生命周期修复会使遗留等待任务在重启后进入已有 interrupted 状态。
-- 以下为历史变更记录，包含当时的方案用语；当前问题卡以 §4 为准。
-- **v0.3.13 → v0.3.14 破坏性变化**：
-  - `TaskStatus` 删除 `blocked`；系统阻碍并入 `failed.fail.reasonCode`。
-  - `task.error / task.reasonCode / task.remediation` 删除；改为 `task.fail = { error, reasonCode? }`。
-  - `task.title` 改名 `task.header`。
-  - `task.question` 字符串删除；改为 `task.questions: QuestionItem[]`。
-  - `task.summary` 删除；`Conversation.outline.summary` 由 Host 自动维护。
-  - `task_update` Worker 状态删除 `blocked`；`fail` 对象必填；`userTodos` 全状态开放。
-  - 新增 `answerTaskQuestions` RPC；问题卡可三处作答。
-- **v0.3.16 → v0.3.17 新增字段**：
-  - `TaskReport.card?: Record<string, unknown>`：dsh-ui 展示卡片 JSON；仅 `status=completed` 时存在。App 可先渲染原生控件，无法识别时降级为 JSON 预览或忽略。
-  - 终态投递给 Lead 的文本会包含 Worker `result` 和序列化后的 `dsh-ui` 围栏；App 若解析主会话文本，需保留围栏原文以供 dsh-genui 客户端渲染。
-  - `Conversation.outline` 仅剩 `summary`；`keyFacts / entities / tags / artifacts / openQuestions` 死字段删除（此前恒为空数组，无消费方）。
-  - `Conversation.todos` 彻底删除（v0.3.15 已移入顶层 `snapshot.schedules`，本版起旧记录中的残留数据直接丢弃，不再迁移）。
-- **v0.3.14 → v0.3.15 破坏性变化**：
-  - `userTodos` 协议改名 `schedules`（无别名）；id 前缀统一 `sch_`（存量迁移分配全新 id，旧 `todo_` id 失效）。
-  - `Conversation.todos` 删除；改为顶层 `snapshot.schedules: Schedule[]`（主会话 scope，含 `conversationId`/`conversationTitle`）。
-  - RPC `setTodoStatus` → `setScheduleStatus`（请求字段 `todoId` → `scheduleId`）。
-  - 新增看板「日程」页签（月历）；日程无时间字段时不进日程页。
-- 下游不应持久化 snapshot 作为长期数据；以 `revision`/`updatedAt` 做增量判断，重拉即可。
-- App 按当前主会话取数，切换主会话必须重新拉取。
+- 按当前主会话拉取 snapshot，切换主会话时重新拉取。使用 `revision` 和 `updatedAt` 判断状态是否变化。
+- domain v3 的旧 `general` 和缺类型会话按 `common` 读取，旧问答与展示按 §4 回看。旧存储域的升级步骤见 [部署与回滚](deployment.md)。
 
 ## 12. 提醒时间的执行边界
 

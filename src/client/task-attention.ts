@@ -10,35 +10,52 @@ interface AttentionSnapshotClient {
 }
 
 interface AttentionSidebar {
+  mounted: { getSnapshot(): string | undefined }
   active(): { kind?: string } | undefined
   isExpanded(): boolean
   openTab(kind: string, options: { params: { sessionId: string } }): void
 }
 
-/** 新请求到达时唤醒看板。已经打开时保留当前焦点和布局。 */
-export function watchInputRequired(options: {
+export function isDispatchedTask(task: Snapshot['tasks'][number]): boolean {
+  return task.startedAt !== undefined || task.status === 'running' || task.status === 'input_required' || task.status === 'completed'
+}
+
+export function revealTaskBoard(sidebar: AttentionSidebar, sessionId: string): void {
+  sidebar.openTab(BOARD_KIND, { params: { sessionId } })
+  window.dispatchEvent(new CustomEvent(BOARD_REVEAL_EVENT, { detail: sessionId }))
+}
+
+/** 已派发任务激活入口，新派发和新待答各自触发展开。 */
+export function watchTaskBoard(options: {
   sessionId: string
   orchestrator: AttentionSnapshotClient
   remoteEvents: { $on(event: string, listener: () => void): () => void }
   sidebarRight: AttentionSidebar
+  onActivation(activated: boolean): void
+  onDispatch(): void
 }): () => void {
-  const { sessionId, orchestrator, remoteEvents, sidebarRight } = options
-  let previous: Set<string> | undefined
-  let requestSeq = 0
+  const { sessionId, orchestrator, remoteEvents, sidebarRight, onActivation, onDispatch } = options
+  let previous: { dispatched: Set<string>; requests: Set<string> } | undefined
   let disposed = false
+  let loading = false
+  let refreshPending = false
 
-  const load = async (): Promise<void> => {
-    const seq = ++requestSeq
+  const refresh = async (): Promise<void> => {
     try {
       const result = await orchestrator.snapshot({ parentSessionId: sessionId })
-      if (disposed || seq !== requestSeq || result.ok !== true) return
-      const next = new Set(result.value.tasks.flatMap(task =>
-        task.pendingRequests?.map(request => JSON.stringify([task.id, request.requestId])) ?? [],
-      ))
+      if (disposed || result.ok !== true) return
+      const tasks = result.value.tasks.filter(isDispatchedTask)
+      const dispatched = new Set(tasks.map(task => task.id))
+      const requests = new Set(tasks.flatMap(task =>
+        task.pendingRequests?.map(request => JSON.stringify([task.id, request.requestId])) ?? []))
       const baseline = previous
-      const hasNewInput = baseline !== undefined && Array.from(next).some(key => !baseline.has(key))
-      previous = next
-      if (!hasNewInput) return
+      previous = { dispatched, requests }
+      const activated = dispatched.size > 0
+      if (!baseline || activated !== (baseline.dispatched.size > 0)) onActivation(activated)
+      if (!baseline || sidebarRight.mounted.getSnapshot() !== sessionId) return
+
+      if ([...dispatched].some(id => !baseline.dispatched.has(id))) return onDispatch()
+      if (![...requests].some(key => !baseline.requests.has(key))) return
 
       let boardVisible = false
       try {
@@ -52,6 +69,17 @@ export function watchInputRequired(options: {
     }
   }
 
+  const load = async (): Promise<void> => {
+    refreshPending = true
+    if (loading) return
+    loading = true
+    while (refreshPending && !disposed) {
+      refreshPending = false
+      await refresh()
+    }
+    loading = false
+  }
+
   void load()
   const timer = setInterval(() => { void load() }, 5000)
   let disposeEvent: (() => void) | undefined
@@ -62,7 +90,6 @@ export function watchInputRequired(options: {
   }
   return () => {
     disposed = true
-    requestSeq += 1
     clearInterval(timer)
     disposeEvent?.()
   }

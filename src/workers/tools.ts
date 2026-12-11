@@ -27,14 +27,14 @@ const reports = [
     status: 'completed',
     parameters: TASK_COMPLETED_TOOL_PARAMETERS,
     description: '提交当前任务的成功结果并结束本轮。',
-    guidance: '请在提交前准备完成所有结果、展示和制品。需要交付 create_ui 生成的卡片时，把工具返回的 uiRef 填入同名字段，result 只写正文。子智能体或后台任务完成后仍由当前 Worker 提交，Lead 据此交付给用户。',
+    guidance: '目标达成后，由当前 Worker 调用本工具提交终态，普通回复无法结算派发。提交前准备好结果和制品，result 写正文，artifacts 填制品路径。需要交付展示卡片时，将返回的 uiRef 填入同名字段。结算成功即结束本轮，由 Lead 交付。',
   },
   {
     name: 'task_failed',
     status: 'failed',
     parameters: TASK_FAILED_TOOL_PARAMETERS,
     description: '提交当前任务的失败原因并结束本轮。',
-    guidance: '任务目标未完成时上报并说明实际阻碍。调查已获得所需结论时应提交成功。',
+    guidance: '确定任务无法完成时，调用本工具提交失败终态并说明实际阻碍。调查已获得所需结论时应提交成功。',
   },
 ] as const
 const todoTool = {

@@ -43,8 +43,8 @@ for (const forbiddenDependency of [
 for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
   if (pkg[field]?.['@cmjt/dsh-personal-memory']) fail(`${field} still declares the removed personal memory package`)
 }
-if (pkg.peerDependencies?.['dsh-interaction-core'] !== '0.1.8' || !pkg.dsh.client.inject.includes('dsh-interaction-core')) {
-  fail('Interaction Core 0.1.8 must be installed as a companion plugin and injected into the Web client')
+if (pkg.peerDependencies?.['dsh-interaction-core'] !== '^0.1.8' || !pkg.dsh.client.inject.includes('dsh-interaction-core')) {
+  fail('Interaction Core ^0.1.8 must be installed as a companion plugin and injected into the Web client')
 }
 
 const client = read('lib/client.js').trimStart()
@@ -53,11 +53,12 @@ const clientId = client.match(/^window\.__ModuleLoader__\.load\(\{\s*id:\s*(["']
 if (clientId !== pkg.name) fail(`client module id must be ${pkg.name}, got ${String(clientId)}`)
 if (!client.includes('exports.apply = apply')) fail('client closure does not export apply')
 if (!client.includes('require("react")') && !client.includes("require('react')")) fail('client must receive react from ModuleLoader')
+if (/require\(["'](?:node:)?process["']\)/.test(client)) fail('client requires the Node process module')
 
 const { TYPERT: host } = await import(new URL('../lib/typert.host.js', import.meta.url))
 const { TYPERT_REMOTE: remote } = await import(new URL('../lib/typert.remote-client.js', import.meta.url))
 if (host?.face !== 'host') fail('host typert face missing')
-const expectedIds = ['snapshot', 'setScheduleStatus', 'checkWorkerTools']
+const expectedIds = ['snapshot', 'setScheduleStatus', 'checkWorkerTools', 'capabilityCatalog']
   .map(method => `${pkg.name}#orchestrator/${method}`).sort()
 for (const [label, manifest, descriptors] of [
   ['host', host, host?.invocations],
@@ -95,6 +96,8 @@ for (const required of [
   'lib/typert.host.js',
   'lib/typert.remote-client.js',
   'lib/worker-runtime.js',
+  'prompts/lead.md',
+  'prompts/worker.md',
   'docs/vendor/fullcalendar/LICENSE.md',
   'docs/vendor/temporal-polyfill/LICENSE',
 ]) {

@@ -23,6 +23,7 @@ describe('Lead roster 提示词', () => {
       taskById: () => ({ status: 'completed', prompt: '需求 {{ }}', result: '结果 {{ }} 与 {{unknown}}' }),
       schedulesOf: () => [{ status: 'pending', title: '日程 {{ }}' }],
       hostCtx: {
+        on: () => () => {},
         agentPresets: { list: async () => [{ id: WORKER_PRESET }], composedPreset: () => LEAD_PRESET },
         get: (name: string) => name === 'dshMasterInteraction' ? interactionFixture().core : undefined,
         logger: { warn: vi.fn() },
@@ -49,32 +50,39 @@ describe('Lead roster 提示词', () => {
     expect(rendered).toContain('日程 {{ }}')
   })
 })
-describe('Worker 环境能力索引', () => {
-  it('按实际通用预设作用域获取能力并过滤内部上报与禁用工具', async () => {
+describe('Worker 模块能力描述', () => {
+  it('只展示能力齐备且为通用执行启用的模块描述', async () => {
     const service = Object.create(OrchestratorService.prototype)
     const common = {}
+    const standard = {}
     const { core } = interactionFixture()
+    const source = new Set(['notes_search'])
+    const yaml = `schemaVersion: 1
+name: '@example/notes'
+description: 查询工作笔记
+targets:
+  lead: { tools: [notes_search] }
+  worker: { tools: [notes_search] }
+`
+    let documents = [{ yaml, enabled: ['lead'] }]
     Object.assign(service, {
+      configRefs: { capabilityModules: { get: () => documents } },
       hostCtx: {
-        agentPresets: { acquireScope: async (id: string) => {
-          if (id !== WORKER_PRESET) throw new Error('未加载标准模式')
-          return { key: common, [Symbol.asyncDispose]: async () => {} }
-        } },
+        agentPresets: { acquireScope: async (id: string) => ({
+          key: id === WORKER_PRESET ? common : standard, [Symbol.asyncDispose]: async () => {},
+        }) },
         get: (name: string) => name === 'tools' ? {
-          definitions: (scope?: object) => {
-            expect(scope).toBe(common)
-            return [
-              { name: 'task_running' }, { name: 'orchestrator_dispatch' },
-              { name: 'validate_dsh_ui' }, { name: 'web_search' }, { name: 'bash' }, { name: 'skill' },
-            ]
-          },
+          definitions: () => [{ name: 'skill' }],
+          executable: (tool: string, key: object) => key === standard && source.has(tool),
         } : name === 'dshMasterInteraction' ? core : undefined,
         logger: { warn: vi.fn() },
       },
     })
-    expect(await service.discoverWorkerCapabilities()).toEqual({
-      tools: ['bash', 'create_ui', 'request_user_input', 'skill', 'web_search'], skills: ['genui'],
-    })
+    expect(await service.discoverWorkerModuleDescriptions()).toEqual([])
+    documents = [{ yaml, enabled: ['worker'] }]
+    expect(await service.discoverWorkerModuleDescriptions()).toEqual(['查询工作笔记'])
+    source.clear()
+    expect(await service.discoverWorkerModuleDescriptions()).toEqual([])
   })
 })
 

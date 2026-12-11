@@ -8,11 +8,10 @@ import { blockReasonCodes, schedulePriorities } from './types.ts'
  */
 export const DISPATCH_TOOL_PARAMETERS = {
   subject: { type: 'string', required: true, description: '短主题' },
-  type: { type: 'string', description: '按最新 Worker 环境能力索引选择类型。新建省略使用 common，复用省略沿用原类型。' },
+  type: { type: 'string', description: '按「Worker 能做什么」中的可派发类型选择。新建省略使用 common，复用省略沿用原类型。' },
   workspaceName: { type: 'string', description: '新建子会话必填：子工作区目录名，必须匹配 ^[a-z0-9][a-z0-9-]{0,79}$（英文小写短横线 slug，如 daily-news、plane-war）；复用已有子会话时忽略' },
-  prompt: { type: 'string', required: true, description: '只写细化后的用户需求；不要拆分步骤、指导执行方法或指定工具/Skill/技术方案/上报字段/展示组件，不要重复环境信息或粘贴无关内部 ID' },
+  prompt: { type: 'string', required: true, description: '尽量原样转交用户输入。只补充执行必需且已确认的信息，例如用户指代的对象。保留原有要求、引用和格式。不要扩大需求或指定做法。' },
   conversationId: { type: 'string', description: '复用已有工作流时提供' },
-  acceptanceCriteria: { type: 'string', description: '可选验收结果：写清怎样算满足用户需求，不写执行步骤或方法' },
   silent: { type: 'boolean', description: '静默后台任务。看板仍显示任务状态，终态不向主会话回投。' },
 } as const
 /** task_* 工具公共字段（与各 input schema 双写：zod 加了字段而这里没加，模型就永远不知道）。 */

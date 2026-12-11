@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import type { Snapshot } from './types.ts'
 import { snapshotResultSchema } from './types.ts'
-import { capabilityToolName } from './workers/modules.ts'
+import { capabilityModuleSchema, capabilityToolName, moduleRoles } from './workers/modules.ts'
 export { snapshotResultSchema } from './types.ts'
 
 export const snapshotRequestSchema = z.object({
@@ -19,19 +19,29 @@ export const setScheduleStatusResultSchema = z.object({
 
 export const checkWorkerToolsRequestSchema = z.object({
   tools: z.array(z.string().regex(capabilityToolName)),
+  target: z.enum(moduleRoles).default('worker'),
 }).strict()
 
 const checkWorkerToolsResultSchema = z.object({ missing: z.array(z.string()) }).strict()
+export const capabilityCatalogRequestSchema = z.strictObject({})
+const capabilityCatalogSchema = z.strictObject({
+  tools: z.array(z.string()),
+  skills: z.array(z.string()),
+  modules: z.array(capabilityModuleSchema),
+})
 
 export type SnapshotRequest = z.input<typeof snapshotRequestSchema>
 export type SetScheduleStatusRequest = z.input<typeof setScheduleStatusRequestSchema>
 export type CheckWorkerToolsRequest = z.input<typeof checkWorkerToolsRequestSchema>
 export type CheckWorkerToolsResult = z.infer<typeof checkWorkerToolsResultSchema>
+export type CapabilityCatalogRequest = z.input<typeof capabilityCatalogRequestSchema>
+export type CapabilityCatalog = z.output<typeof capabilityCatalogSchema>
 
 export interface OrchestratorClient {
   snapshot(request: SnapshotRequest): Promise<Snapshot>
   setScheduleStatus(request: SetScheduleStatusRequest): Promise<z.infer<typeof setScheduleStatusResultSchema>>
   checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult>
+  capabilityCatalog(request: CapabilityCatalogRequest): Promise<CapabilityCatalog>
 }
 
 const PACKAGE = '@cmjt/dsh-orchestrator'
@@ -70,6 +80,7 @@ export const TYPERT_REMOTE = {
     buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/snapshot', 'snapshot', 'SnapshotRequest', snapshotRequestSchema, snapshotResultSchema),
     buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/setScheduleStatus', 'setScheduleStatus', 'SetScheduleStatusRequest', setScheduleStatusRequestSchema, setScheduleStatusResultSchema),
     buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/checkWorkerTools', 'checkWorkerTools', 'CheckWorkerToolsRequest', checkWorkerToolsRequestSchema, checkWorkerToolsResultSchema),
+    buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/capabilityCatalog', 'capabilityCatalog', 'CapabilityCatalogRequest', capabilityCatalogRequestSchema, capabilityCatalogSchema),
   ],
 }
 

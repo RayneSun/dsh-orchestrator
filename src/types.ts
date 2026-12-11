@@ -24,6 +24,7 @@ export const defaultDeliveryToggles: DeliveryToggles = {
 export const blockReasonCodes = ['permission_denied', 'configuration', 'dependency', 'network', 'resource', 'runtime'] as const
 
 const trimmed = z.string().trim().min(1)
+const taskPromptSchema = z.string().regex(/\S/u, '任务需求不能为空')
 
 const now = () => new Date().toISOString()
 
@@ -256,8 +257,7 @@ const baseTaskSchema = z.object({
   conversationId: trimmed,
   predecessorTaskId: z.string().nullable().default(null),
   subject: trimmed,
-  prompt: trimmed,
-  acceptanceCriteria: z.string().optional(),
+  prompt: taskPromptSchema,
   status: z.enum(taskStatuses).default('queued'),
   /** 极简状态标题（最多 8 个字，手机端/折叠态展示），progressNote 的压缩版。长度只在 task_* 输入边界限制，存储层不加约束。 */
   header: z.string().optional(),
@@ -378,7 +378,6 @@ export function createTask(input: {
   predecessorTaskId: string | null
   subject: string
   prompt: string
-  acceptanceCriteria?: string
   silent?: boolean
 }): TaskRecord {
   const ts = timestamp()
@@ -389,7 +388,6 @@ export function createTask(input: {
     predecessorTaskId: input.predecessorTaskId,
     subject: input.subject,
     prompt: input.prompt,
-    ...input.acceptanceCriteria ? { acceptanceCriteria: input.acceptanceCriteria } : {},
     status: 'queued',
     silent: input.silent ?? false,
     progressSteps: [],
@@ -413,9 +411,8 @@ export const dispatchInputSchema = z.object({
   subject: z.string().trim().min(1).max(200),
   type: z.string().regex(workerTypePattern).optional(),
   workspaceName: workspaceNameSchema.optional(),
-  prompt: z.string().trim().min(1).max(100_000),
+  prompt: taskPromptSchema.max(100_000),
   conversationId: z.string().trim().min(1).optional(),
-  acceptanceCriteria: z.string().trim().min(1).max(10_000).optional(),
   silent: z.boolean().optional(),
 }).strict().superRefine((value, ctx) => {
   // 新建子会话必须显式给英文目录名；复用已有子会话时沿用原目录，无需传。

@@ -1,6 +1,6 @@
 # Interaction Core 待办与验收
 
-当前接口见[看板数据接口](docs/board-api.md)，Alpha 部署版本、归档校验值、回滚位置和历史验收见[接入记录](docs/milestones/interaction-core-alpha.md)。
+当前接口见[看板数据接口](docs/board-api.md)，现行部署版本、归档校验值和回滚位置见[部署与回滚](docs/deployment.md)。
 
 ## 待办
 

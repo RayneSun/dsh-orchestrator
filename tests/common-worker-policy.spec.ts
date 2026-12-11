@@ -3,11 +3,11 @@ import { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Session, type SessionId } from '@deepseek-ai/dsh-session'
 import { OrchestratorService } from '../src/service.ts'
 import { apply as applyRuntime } from '../src/workers/preset-runtime.ts'
-import { workerModulesField, workerToolsToCheck } from '../src/client/worker-module-settings.tsx'
+import { applyModuleEdit, moduleDraft, parseModuleDraft, toolsToCheck } from '../src/client/capability-module-config.ts'
 import { createScope, scopeParentOf } from '@deepseek-ai/dsh-scope'
 import { installStandardTools } from '../src/workers/standard-capabilities.ts'
 import { WORKER_PRESET, WorkerCatalog } from '../src/workers/catalog.ts'
-import type { WorkerModules } from '../src/workers/modules.ts'
+import { configuredModules, moduleYaml, parseModuleYaml, type WorkerModules } from '../src/workers/modules.ts'
 import { interactionFixture } from './helpers/interaction.ts'
 import { agentSurface } from './helpers/agent-surface.ts'
 
@@ -75,8 +75,8 @@ describe('通用执行白名单', () => {
       const signal = AbortSignal.timeout(5000)
       const toolSet = await f.ctx.tools.resolve({ agent: f.agent, signal, modelSelection: { provider: 'test', model: 'test' } })
       const genui = await f.ctx.systemPrompt.assemble({ scope: f.agent, signal, toolSet })
-      expect(f.ctx.systemPrompt.refreshContext(genui, { scope: f.agent, signal }).contexts)
-        .toContainEqual(expect.objectContaining(core.genuiContext!))
+      expect(f.ctx.systemPrompt.refreshContext(genui, { scope: f.agent, signal }).contexts
+        .some(context => context.text.includes('# 生成式 UI'))).toBe(false)
       toolSet.dispose()
       removeSkillTool()
 
@@ -95,7 +95,14 @@ describe('通用执行白名单', () => {
       const step = (turn: number) => f.agent.ctx.waterfall('agent/pre-step', {
         agent: f.agent, turn, step: 1, signal, messages: [], modelSelection,
       }, async () => ({ kind: 'enter' as const, messages: [] }))
+      const prior = { name: 'interaction:genui', text: '旧的内置 GenUI 说明' }
+      session.append('user/message', createUserMessage({
+        source: { kind: 'runtime-context', form: 'snapshot', sections: [prior] } as unknown as
+          Parameters<typeof createUserMessage>[0]['source'],
+        content: [{ type: 'text', text: prior.text }],
+      }), { surfaceOp: 'append' })
       await step(1)
+      expect(JSON.stringify(session.deriveMessages())).not.toContain(prior.text)
       session.append('user/message', createUserMessage({
         source: { kind: 'skill-invocation', name: externalSkill.name, form: 'instructions' } as unknown as
           Parameters<typeof createUserMessage>[0]['source'],
@@ -121,16 +128,38 @@ describe('通用执行白名单', () => {
     }
   })
 
-  it('设置保存结构化模块，验证重复 ID 和受管任务工具', () => {
-    const draft = JSON.stringify([{ ...module, tools: 'create_ppt_project, export_deck\nexport_deck', skills: 'dsh-ppt-workflow' }])
+  it('按插件名称导入一份 YAML，保存配套开关并拒绝重复模块和专项工具', () => {
     const { id, ...fields } = module
-    expect(workerModulesField.parse(draft)).toEqual({
-      kind: 'set', value: { [id]: { ...fields, tools: ['create_ppt_project', 'export_deck'] } },
-    })
-    expect(workerModulesField.parse(JSON.stringify([{ ...module, tools: 'task_todo', skills: '' }])))
-      .toBeUndefined()
-    expect(workerModulesField.parse(JSON.stringify([...JSON.parse(draft), ...JSON.parse(draft)]))).toBeUndefined()
+    const legacy = { [id]: fields }
+    const saved = configuredModules(undefined, legacy)
+    expect(saved[0].enabled).toEqual(['worker'])
+    const [previous] = saved
+    const row = moduleDraft(previous)
+    const next = parseModuleDraft(row)
+    const documents = applyModuleEdit({ workerModules: legacy }, { previous, next })
+    expect(configuredModules(documents)).toEqual(saved)
+    expect(row.name).toBe(id)
+    expect(() => parseModuleDraft({ ...row, targets: { worker: { tools: 'task_todo', skills: '', context: '' } } })).toThrow()
+    expect(() => applyModuleEdit({ capabilityModules: documents }, { next })).toThrow('模块名称重复')
     expect(() => OrchestratorService.Config({ workerModules: { [id]: { ...fields, tools: ['orchestrator_dispatch'] } } })).toThrow()
+    expect(() => configuredModules([{ yaml: 'name: nope', enabled: [] }])).toThrow()
+    expect(OrchestratorService.Config({}).capabilityModules.get()).toBeUndefined()
+    expect(OrchestratorService.Config({ capabilityModules: [] }).capabilityModules.get()).toEqual([])
+    const definition = parseModuleYaml(`schemaVersion: 1
+name: '@example/memory'
+targets:
+  lead:
+    tools: [memory_read, memory_read]
+    context: |-
+      # 查询
+      保留字面内容 {{role}}。
+  worker:
+    skills: [memory-writing]
+`)
+    expect(definition.targets.lead?.tools).toEqual(['memory_read'])
+    expect(parseModuleYaml(moduleYaml(definition))).toEqual(definition)
+    expect(() => parseModuleYaml(moduleYaml(definition) + 'enabled: true\n')).toThrow()
+    expect(() => parseModuleYaml(moduleYaml(definition) + '---\nname: other\n')).toThrow()
   })
 
   it('按通用和标准预设检查工具，排除依赖其他会话和预设准入的工具', async () => {
@@ -202,14 +231,17 @@ describe('通用执行白名单', () => {
     }
   })
 
-  it('保存检查新启用模块的工具和已启用模块新增的工具', () => {
+  it('保存按角色检查新启用和新增的工具', () => {
     const { id, ...fields } = module
-    const saved = { [id]: fields }
-    const draft = (value: WorkerModules) => workerModulesField.format(value)
-    expect(workerToolsToCheck(draft({ [id]: { ...fields, description: '改名' } }), saved)).toEqual([])
-    expect(workerToolsToCheck(draft(saved), { [id]: { ...fields, enabled: false } })).toEqual(fields.tools)
-    expect(workerToolsToCheck(draft({ [id]: { ...fields, tools: ['new_tool'] } }), saved)).toEqual(['new_tool'])
-    expect(workerToolsToCheck(draft({ [id]: { ...fields, tools: [...fields.tools, 'image_generate'] } }), saved)).toEqual(['image_generate'])
-    expect(workerToolsToCheck(draft({ [id]: { ...fields, enabled: false } }), saved)).toEqual([])
+    const [previous] = configuredModules(undefined, { [id]: fields })
+    const draft = moduleDraft(previous)
+    draft.targets.lead = { tools: 'read_memory', skills: '', context: '' }
+    draft.targets.worker!.tools += '\nimage_generate'
+    draft.enabled = [...draft.enabled, 'lead']
+    const edit = { previous, next: parseModuleDraft(draft) }
+    expect(toolsToCheck(edit, 'lead')).toEqual(['read_memory'])
+    expect(toolsToCheck(edit, 'worker')).toEqual(['image_generate'])
+    draft.enabled = []
+    expect(toolsToCheck({ previous, next: parseModuleDraft(draft) }, 'worker')).toEqual([])
   })
 })

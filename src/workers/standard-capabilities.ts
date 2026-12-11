@@ -3,6 +3,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { scopeParentOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { commonWorkerToolNames } from '../capabilities.ts'
+import { capabilityModulesChanged } from './modules.ts'
 
 const builtin = new Set(commonWorkerToolNames)
 
@@ -12,7 +13,8 @@ export async function acquireStandardScope(host: Context) {
 }
 
 /** Only borrow tool definitions that can run outside their original preset's step. */
-export async function installStandardTools(host: Context, agent: Agent, names: () => ReadonlySet<string>, keep: (dispose: () => unknown) => void) {
+export async function installStandardTools(host: Context, agent: Agent, names: () => ReadonlySet<string>, keep: (dispose: () => unknown) => void,
+  native = builtin, inherit = true) {
   const tools = agent.ctx.tools
   const installed = new Map<string, { source: ToolDefinition; dispose: () => void }>()
   let standardKey: ScopeKey | undefined
@@ -26,10 +28,11 @@ export async function installStandardTools(host: Context, agent: Agent, names: (
     entry?.dispose()
   }
 
+  const isNative = (name: string) => native.has(name) || (inherit && !!tools.get(name, scopeParentOf(agent)))
   const reconcile = () => {
     const selected = new Map<string, ToolDefinition>()
     if (standardKey) for (const name of names()) {
-      if (builtin.has(name) || tools.get(name, scopeParentOf(agent))) continue
+      if (isNative(name)) continue
       const tool = tools.executable(name, standardKey)
       if (tool && (installed.has(name) || !tools.get(name, agent))) selected.set(name, tool)
     }
@@ -40,7 +43,7 @@ export async function installStandardTools(host: Context, agent: Agent, names: (
       if (installed.has(name)) continue
       const current = async () => {
         const lease = await acquireStandardScope(host)
-        if (lease && !disposed && names().has(name) && !tools.get(name, scopeParentOf(agent))
+        if (lease && !disposed && names().has(name) && !isNative(name)
           && tools.executable(name, lease.key) === source) return lease
         await lease?.[Symbol.asyncDispose]()
         return undefined
@@ -83,14 +86,16 @@ export async function installStandardTools(host: Context, agent: Agent, names: (
     return pending
   }
   const offTools = host.on('tools/change', refresh)
-  const offConfig = host.on('loader/volatile-update', paths => {
-    if (!paths.some(([key]) => key === 'workerModules')) return
+  const changed = () => {
     reconcile()
     return refresh()
-  })
+  }
+  const offConfig = host.on('loader/volatile-update', paths => { if (capabilityModulesChanged(paths)) return changed() })
+  const offBundles = host.on('orchestrator/bundle-modules-changed', changed)
   keep(() => {
     disposed = true
     offConfig()
+    offBundles()
     offTools()
     for (const name of installed.keys()) remove(name)
     return pending

@@ -40,15 +40,15 @@ describe('工具输入 Zod 校验', () => {
     expect(parsed.answers?.[0].selected).toEqual(['甲'])
   })
 
-  it('接受完整 dispatch 参数并规范化空白', () => {
+  it('dispatch 规范化主题并保留需求原始格式', () => {
+    const prompt = '  请查询上海天气\n    引用原文\n'
     const parsed = dispatchInputSchema.parse({
       subject: '  查询天气  ',
-      prompt: '请查询上海天气',
+      prompt,
       workspaceName: 'weather-query',
-      acceptanceCriteria: ' 给出温度 ',
     })
     expect(parsed.subject).toBe('查询天气')
-    expect(parsed.acceptanceCriteria).toBe('给出温度')
+    expect(parsed.prompt).toBe(prompt)
   })
 
   it.each(['subject', 'prompt'] as const)('dispatch 拒绝空的 %s', (field) => {
@@ -65,6 +65,9 @@ describe('工具输入 Zod 校验', () => {
     }).success).toBe(false)
     expect(dispatchInputSchema.safeParse({
       subject: '主题', prompt: '内容', scene: 'code',
+    }).success).toBe(false)
+    expect(dispatchInputSchema.safeParse({
+      subject: '主题', prompt: '内容', workspaceName: 'demo-task', acceptanceCriteria: '旧字段',
     }).success).toBe(false)
   })
 
@@ -170,12 +173,9 @@ describe('工具输入 Zod 校验', () => {
     expect(conversationIdInputSchema.safeParse({ conversationId: 'conv_1' }).success).toBe(true)
   })
 
-  it('dispatch 限制主题、需求和验收标准长度，outline 列表最多 50 项', () => {
+  it('dispatch 限制主题和需求长度，进展上报拒绝已移除的字段', () => {
     expect(dispatchInputSchema.safeParse({ subject: 'a'.repeat(201), prompt: 'p', workspaceName: 'demo-task' }).success).toBe(false)
     expect(dispatchInputSchema.safeParse({ subject: 's', prompt: 'a'.repeat(100_001), workspaceName: 'demo-task' }).success).toBe(false)
-    expect(dispatchInputSchema.safeParse({
-      subject: 's', prompt: 'p', acceptanceCriteria: 'a'.repeat(10_001),
-    }).success).toBe(false)
     expect(taskRunningInputSchema.safeParse({ outlinePatch: { tags: ['t'] } }).success).toBe(false)
     expect(taskRunningInputSchema.safeParse({ summary: '旧版本 summary 字段' }).success).toBe(false)
   })

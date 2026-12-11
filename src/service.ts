@@ -14,26 +14,32 @@ import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import { deliveryNotice, renderWorkerCapabilityIndex, revisionPrompt, todoProjection, todoStatusSection, workerPrompt, type WorkerCapabilityIndex } from './messages.ts'
+import { deliveryNotice, renderWorkerCapabilities, revisionPrompt, todoProjection, todoStatusSection, workerPrompt } from './messages.ts'
 import { type ScheduleServiceLike, type SessionActivityGroup } from './host-contracts.ts'
 import { DISPATCH_TOOL_PARAMETERS } from './tool-parameters.ts'
-import { checkWorkerToolsRequestSchema, type CheckWorkerToolsRequest, type CheckWorkerToolsResult, type SetScheduleStatusRequest, type SnapshotRequest } from './remote.ts'
+import {
+  capabilityCatalogRequestSchema, checkWorkerToolsRequestSchema,
+  type CapabilityCatalog, type CapabilityCatalogRequest, type CheckWorkerToolsRequest, type CheckWorkerToolsResult,
+  type SetScheduleStatusRequest, type SnapshotRequest,
+} from './remote.ts'
 import { toJson } from './json.ts'
 import { isUnfinishedTask } from './task-lifecycle.ts'
 import { planScheduleChanges } from './schedule-changes.ts'
 import { isWorkerToolForbidden } from './worker-policy.ts'
-import { installLeadToolPolicy } from './lead-policy.ts'
+import { installLeadToolPolicy, leadToolAllowList } from './lead-policy.ts'
 import { COMMON_WORKER, WORKER_PRESET, WorkerCatalog, workerTypePattern, type WorkerBinding, type WorkerDefinition } from './workers/catalog.ts'
-import { commonWorkerAllowlist, installCommonWorkerPolicy, permitsCommonWorkerTool } from './workers/common-policy.ts'
-import { capabilityToolName, capabilitySkillName, type WorkerModules } from './workers/modules.ts'
-import { commonWorkerSkills, type SkillRegistry } from './workers/skills.ts'
+import { commonWorkerAllowlist, installCommonWorkerPolicy, installSkillHistoryPolicy, permitsCommonWorkerTool } from './workers/common-policy.ts'
+import { capabilityToolName, capabilitySkillName, capabilityModulesChanged, configuredModules, moduleTargets, type CapabilityModule, type ModuleDocument, type ModuleRole, type WorkerModules } from './workers/modules.ts'
+import { discoverBundleModules } from './workers/bundle-modules.ts'
+import { filteredModuleSkills, type SkillRegistry } from './workers/skills.ts'
+import { moduleContextName, registerModuleContext, skillLookup } from './workers/module-context.ts'
 import { acquireStandardScope, installStandardTools } from './workers/standard-capabilities.ts'
 import { commonWorkerCoreTools, commonWorkerToolNames } from './capabilities.ts'
 import { discardRecoveredDispatches, WorkerExecutions, type WorkerExecution } from './workers/execution.ts'
 import { normalizeCompletedDisplay } from './workers/completed-display.ts'
 import { isWorkerReportTool, registerWorkerTools, sharedJsonOutput } from './workers/tools.ts'
-import { pendingWorkerRequests, requireInteractionCore, revokeWorkerInteraction, taskStatusEvent, type InteractionCore } from './interaction.ts'
-import { registerGenuiGuidance } from './workers/genui-guidance.ts'
+import { pendingWorkerRequests, requireInteractionCore, revokeWorkerInteraction, taskStatusEvent } from './interaction.ts'
+import { retireRuntimeGuidance, watchRuntimeGuidance } from './workers/runtime-guidance.ts'
 import { normalizeProgressSteps } from './progress.ts'
 import { scheduleCreateCallId, scheduleCreateResult } from './native-schedules.ts'
 import { readModelAttribution, withModelAttribution } from './model-info.ts'
@@ -99,6 +105,8 @@ declare module '@deepseek-ai/cordis' {
   interface Events {
     /** V1 外部插件复用已允许转发的通用变更载波；客户端收到后只刷新看板。 */
     'commands/change'(): void
+    'app-boot/config-reload'(): void
+    'orchestrator/bundle-modules-changed'(): void
     'loader/volatile-update'(paths: readonly (readonly string[])[]): void
   }
 }
@@ -139,14 +147,13 @@ function isSessionNotFoundError(error: unknown): boolean {
     || typeof candidate.message === 'string' && candidate.message.includes('not found')
 }
 
-/** dispatch 入参 -> TaskRecord：新建与复用分支共用，避免验收/静默样板双写。 */
+/** 新建和复用会话共用同一条派发记录构造路径。 */
 function buildTask(args: DispatchInput, ids: { id: string; parentSessionId: string; conversationId: string; predecessorTaskId: string | null }): TaskRecord {
   return createTask({
     ...ids,
     subject: args.subject,
     prompt: args.prompt,
-    ...args.acceptanceCriteria ? { acceptanceCriteria: args.acceptanceCriteria } : {},
-    ...args.silent ? { silent: true } : {},
+    silent: args.silent,
   })
 }
 
@@ -197,6 +204,7 @@ interface OrchestratorConfigRefs {
   workerModel?: ConfigRef<string>
   workerReasoningEffort?: ConfigRef<string>
   workerModules?: ConfigRef<WorkerModules>
+  capabilityModules?: ConfigRef<ModuleDocument[] | null>
 }
 
 export class OrchestratorService extends TypertRemoteService {
@@ -230,6 +238,11 @@ export class OrchestratorService extends TypertRemoteService {
       tools: sz.array(sz.string().pattern(capabilityToolName)).default([]),
       skills: sz.array(sz.string().pattern(capabilitySkillName)).default([]),
     }), sz.string().pattern(workerTypePattern)).default({}).volatile(),
+    capabilityModules: sz.union([sz.array(sz.object({
+      yaml: sz.string().required(),
+      enabled: sz.array(sz.union(['lead', 'worker'] as const)).default([]),
+      source: sz.const('bundle'),
+    })), sz.const(null)]).default(null).volatile(),
   })
 
   private readonly workerCatalog: WorkerCatalog
@@ -252,7 +265,12 @@ export class OrchestratorService extends TypertRemoteService {
   private readonly activeScheduleIds = new Map<string, Set<string>>()
   /** childSessionId -> callId -> 原生 schedule_create 执行归属。 */
   private readonly pendingScheduleCalls = new Map<string, Map<string, PendingScheduleCall>>()
-  private cachedWorkerAllowlist?: { modules?: WorkerModules; policy: ReturnType<typeof commonWorkerAllowlist> }
+  private bundledModules: CapabilityModule[] = []
+  private bundleRefresh?: Promise<void>
+  private cachedModules?: {
+    documents?: ModuleDocument[]; legacy?: WorkerModules; bundled: CapabilityModule[]
+    modules: ReturnType<typeof configuredModules>; worker: ReturnType<typeof commonWorkerAllowlist>
+  }
   /** childSessionId -> 已同步到 DSH 侧栏的标题（不含定时标记前缀），用于跳过无谓 rename。 */
   private readonly syncedTitles = new Map<string, string>()
   private scheduleSyncTimer: ReturnType<typeof setTimeout> | undefined
@@ -263,6 +281,7 @@ export class OrchestratorService extends TypertRemoteService {
     this.markRemote('snapshot')
     this.markRemote('setScheduleStatus')
     this.markRemote('checkWorkerTools')
+    this.markRemote('capabilityCatalog')
     this.workerCatalog = new WorkerCatalog(configRefs?.workers)
     this.ready = this.start()
   }
@@ -300,7 +319,7 @@ export class OrchestratorService extends TypertRemoteService {
   }
 
   /** Standalone tsdown does not run Typert's decorator lowering; use its public decorator API once per instance. */
-  private markRemote(method: 'snapshot' | 'setScheduleStatus' | 'checkWorkerTools'): void {
+  private markRemote(method: 'snapshot' | 'setScheduleStatus' | 'checkWorkerTools' | 'capabilityCatalog'): void {
     const prototype = Object.getPrototypeOf(this) as Record<typeof method, unknown>
     let initializer: (() => void) | undefined
     Remote(method)(prototype[method] as never, {
@@ -318,6 +337,7 @@ export class OrchestratorService extends TypertRemoteService {
     const domain = await this.hostCtx.storageDomain.open(orchestratorDomain)
     this.domain = domain
     try {
+      await this.refreshBundleModules(false)
       await this.registerPresets()
       this.hostCtx.effect(() => {
         const offStatuses = Object.entries(taskReportInputSchemas).map(([status, schema]) =>
@@ -339,6 +359,7 @@ export class OrchestratorService extends TypertRemoteService {
         const offDisposed = this.hostCtx.on('agent/disposed', ({ agent }) => {
           void this.resetInstalled(String(agent.session.id))
         })
+        const offReload = this.hostCtx.on('app-boot/config-reload', () => { void this.refreshBundleModules(true) })
         // 定时任务标记：schedule 服务每次提交变更（创建/更新/删除/投递）后广播，防抖后全量核对。
         const offScheduleChanged = (this.hostCtx.on as (name: string, listener: () => void) => () => void)
           .call(this.hostCtx, 'schedule/changed', () => this.queueScheduleMarkSync())
@@ -357,6 +378,7 @@ export class OrchestratorService extends TypertRemoteService {
           offPreset()
           offCreated()
           offDisposed()
+          offReload()
           offScheduleChanged()
           offActivity()
           if (this.scheduleSyncTimer) clearTimeout(this.scheduleSyncTimer)
@@ -548,12 +570,34 @@ export class OrchestratorService extends TypertRemoteService {
     this.installed.set(key, list)
   }
 
-  private workerAllowlist() {
-    const modules = this.configRefs?.workerModules?.get()
-    if (!this.cachedWorkerAllowlist || this.cachedWorkerAllowlist.modules !== modules) {
-      this.cachedWorkerAllowlist = { modules, policy: commonWorkerAllowlist(modules) }
+  private refreshBundleModules(reloaded: boolean): Promise<void> {
+    this.bundleRefresh = (this.bundleRefresh ?? Promise.resolve()).then(async () => {
+      const modules = await discoverBundleModules(this.hostCtx, reloaded).catch(error => {
+        this.hostCtx.logger.warn(`orchestrator: cannot discover capability modules: ${String(error)}`)
+        return []
+      })
+      if (JSON.stringify(modules) === JSON.stringify(this.bundledModules)) return
+      this.bundledModules = modules
+      this.hostCtx.emit('orchestrator/bundle-modules-changed')
+      if (reloaded) this.hostCtx.emit('commands/change')
+    })
+    return this.bundleRefresh
+  }
+
+  private moduleConfig() {
+    const documents = this.configRefs?.capabilityModules?.get() ?? undefined
+    const legacy = documents === undefined ? this.configRefs?.workerModules?.get() : undefined
+    const bundled = this.bundledModules
+    if (!this.cachedModules || this.cachedModules.documents !== documents || this.cachedModules.legacy !== legacy || this.cachedModules.bundled !== bundled) {
+      const modules = configuredModules(documents, legacy)
+        .filter(({ module, source }) => source !== 'bundle' || bundled?.some(item => item.name === module.name))
+      this.cachedModules = { documents, legacy, bundled, modules, worker: commonWorkerAllowlist(moduleTargets(modules, 'worker')) }
     }
-    return this.cachedWorkerAllowlist.policy
+    return this.cachedModules
+  }
+
+  private workerAllowlist() {
+    return this.moduleConfig().worker
   }
 
   admitsCommonWorkerTool(tool: ToolDefinition): boolean {
@@ -561,50 +605,79 @@ export class OrchestratorService extends TypertRemoteService {
   }
 
   async checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult> {
-    const { tools } = checkWorkerToolsRequestSchema.parse(request)
+    const { tools, target } = checkWorkerToolsRequestSchema.parse(request)
     if (!tools.length) return { missing: [] }
     const registry = this.hostCtx.get('tools')
     if (!registry) throw new Error('工具注册表暂不可用')
     await this.ready
-    await using scope = await this.hostCtx.agentPresets.acquireScope(WORKER_PRESET)
-    const available = new Set<string>(commonWorkerCoreTools)
-    for (const tool of registry.definitions(scope.key)) available.add(tool.name)
+    const worker = target === 'worker'
+    await using scope = await this.hostCtx.agentPresets.acquireScope(worker ? WORKER_PRESET : LEAD_PRESET)
+    const available = new Set<string>(worker ? [...commonWorkerCoreTools, ...registry.definitions(scope.key).map(tool => tool.name)] : leadToolAllowList())
     const candidates = [...new Set(tools)].filter(name => !available.has(name))
     if (!candidates.length) return { missing: [] }
     await using standard = await acquireStandardScope(this.hostCtx)
-    return { missing: candidates.filter(name => commonWorkerToolNames.includes(name) || !standard || !registry.executable(name, standard.key)) }
+    return { missing: candidates.filter(name => worker && commonWorkerToolNames.includes(name) || !standard || !registry.executable(name, standard.key)) }
+  }
+
+  async capabilityCatalog(request: CapabilityCatalogRequest): Promise<CapabilityCatalog> {
+    capabilityCatalogRequestSchema.parse(request)
+    await this.ready
+    await this.bundleRefresh
+    const modules = this.bundledModules ?? []
+    await using standard = await acquireStandardScope(this.hostCtx)
+    if (!standard) return { tools: [], skills: [], modules }
+    const tools = this.hostCtx.get('tools')
+    const skills = this.hostCtx.get('skills') as SkillRegistry | undefined
+    const lookup = { scope: standard.key }
+    const snapshot = await skills?.snapshot(lookup)
+    return {
+      tools: (tools?.definitions(standard.key) ?? []).map(tool => tool.name)
+        .filter(name => capabilityToolName.test(name) && tools?.executable(name, standard.key)).sort(),
+      skills: (snapshot?.skills ?? []).filter(skill => skill.invocation.modelInvocable).map(skill => skill.name).sort(),
+      modules,
+    }
   }
 
   workerSkills() {
-    return commonWorkerSkills(requireInteractionCore(this.hostCtx),
-      () => this.hostCtx.get('skills') as SkillRegistry | undefined,
-      () => this.workerAllowlist().skills,
-      () => acquireStandardScope(this.hostCtx))
+    const core = requireInteractionCore(this.hostCtx)
+    return this.moduleSkills(() => this.workerAllowlist().skills, { ...core.genui, provider: 'dsh-interaction-core' })
   }
 
-  /** Lead 只索引通用预设可用的能力。扩展项必须已注册。 */
-  private async discoverWorkerCapabilities(): Promise<WorkerCapabilityIndex> {
+  private moduleSkills(names: () => ReadonlySet<string>, builtin?: Parameters<typeof filteredModuleSkills>[3]) {
+    return filteredModuleSkills(
+      () => this.hostCtx.get('skills') as SkillRegistry | undefined,
+      names, () => acquireStandardScope(this.hostCtx), builtin)
+  }
+
+  /** 只呈现通用执行已启用且能力齐备的模块描述。 */
+  private async discoverWorkerModuleDescriptions(): Promise<string[]> {
     try {
+      const candidates = this.moduleConfig().modules.flatMap(({ module, enabled }) => {
+        const target = module.targets.worker
+        const description = module.description.trim().replace(/\s+/gu, ' ')
+        return description && target && enabled.includes('worker') && (target.tools.length || target.skills.length)
+          ? [{ description, target }] : []
+      })
+      if (!candidates.length) return []
       const tools = this.hostCtx.get('tools')
-      if (!tools) return { tools: [], skills: [] }
+      if (!tools) return []
       await using scope = await this.hostCtx.agentPresets.acquireScope(WORKER_PRESET)
       const visible = new Set<string>(commonWorkerCoreTools)
       for (const { name } of tools.definitions(scope.key)) visible.add(name)
-      const candidates = [...this.workerAllowlist().tools].filter(name => !visible.has(name) && !commonWorkerToolNames.includes(name))
-      await using standard = candidates.length ? await acquireStandardScope(this.hostCtx) : undefined
-      if (standard) for (const name of candidates) {
+      const missing = new Set(candidates.flatMap(({ target }) => target.tools)
+        .filter(name => !visible.has(name) && !commonWorkerToolNames.includes(name)))
+      await using standard = missing.size ? await acquireStandardScope(this.hostCtx) : undefined
+      if (standard) for (const name of missing) {
         if (tools.executable(name, standard.key)) visible.add(name)
       }
-      const skills = visible.has('skill') ? await this.workerSkills().list({ scope: scope.key }) : []
-      const active = this.workerAllowlist()
-      return {
-        tools: [...visible].filter(name => active.tools.has(name)).sort(),
-        skills: skills.filter(skill => skill.invocation.modelInvocable && (skill.name === 'genui' || active.skills.has(skill.name)))
-          .map(skill => skill.name).sort(),
-      }
+      const skills = visible.has('skill') && candidates.some(({ target }) => target.skills.length)
+        ? await this.workerSkills().list({ scope: scope.key }) : []
+      const admittedSkills = new Set(skills.filter(skill => skill.invocation.modelInvocable).map(skill => skill.name))
+      return [...new Set(candidates.filter(({ target }) => target.tools.every(name => visible.has(name))
+        && target.skills.every(name => admittedSkills.has(name))).map(({ description }) => description))]
     } catch (error) {
-      this.hostCtx.logger.warn(`orchestrator: worker capability discovery failed: ${String(error)}`)
-      return { tools: [], skills: [] }
+      this.hostCtx.logger.warn(`orchestrator: worker module description discovery failed: ${String(error)}`)
+      return []
     }
   }
 
@@ -617,7 +690,10 @@ export class OrchestratorService extends TypertRemoteService {
       const teardown = this.resetInstalled(key)
       try {
         if (this.composedPreset(agent) === WORKER_PRESET) await this.configureCommonWorker(agent)
-        else if (this.isWorkerPreset(agent)) this.registerWorkerGenui(agent)
+        else {
+          if (this.isWorkerPreset(agent)) this.registerWorkerGenui(agent)
+          watchRuntimeGuidance(agent, moduleContextName, () => '', dispose => this.keep(agent, dispose))
+        }
       }
       finally { await teardown }
       return
@@ -647,28 +723,34 @@ export class OrchestratorService extends TypertRemoteService {
     this.keep(agent, lockdown)
     const isCurrent = () => this.isLead(agent) && this.installed.get(key)?.includes(lockdown) === true
     const availableWorkers = () => this.workerCatalog.available(() => this.hostCtx.agentPresets.list())
-    let workers: WorkerDefinition[] = []
-    let capabilities: WorkerCapabilityIndex = { tools: [], skills: [] }
+    const capabilityContext = 'orchestrator:worker-capabilities'
+    let capabilityText = renderWorkerCapabilities([], [])
+    let previous: string | undefined
     const refresh = async () => {
-      const [available, index] = await Promise.all([availableWorkers(), this.discoverWorkerCapabilities()])
-      workers = available
-      capabilities = index
+      const [workers, descriptions] = await Promise.all([availableWorkers(), this.discoverWorkerModuleDescriptions()])
+      capabilityText = renderWorkerCapabilities(descriptions, workers)
     }
     const initial = refresh()
     // RC1 在请求入轮前重绘已注册的运行时上下文。工具参数保持稳定，类型由实时目录校验。
-    this.keep(agent, scoped.on('agent/pre-step', async ({ agent: owner }, next) => {
+    this.keep(agent, scoped.on('agent/pre-step', async ({ agent: owner, turn, step }, next) => {
       const decision = await next()
       if (owner === agent && decision.kind === 'enter') {
         await initial.catch(() => undefined)
         await refresh()
+        if (previous !== capabilityText) {
+          previous = capabilityText
+          if (retireRuntimeGuidance(agent.session, turn, step, capabilityContext, capabilityText)) {
+            return { ...decision, startsRequestSeries: true }
+          }
+        }
       }
       return decision
     }))
     this.keep(agent, scoped.systemPrompt.context({
-      name: 'orchestrator:worker-capabilities',
+      name: capabilityContext,
       order: 609,
       required: true,
-      text: () => renderWorkerCapabilityIndex(capabilities, workers),
+      text: () => capabilityText,
       interpolate: false,
     }))
     this.keep(agent, scoped.systemPrompt.context({
@@ -680,6 +762,7 @@ export class OrchestratorService extends TypertRemoteService {
     }))
     for (const tool of this.leadTools(agent)) this.keep(agent, scoped.tools.register(tool, { when: () => this.isLead(agent) }))
     this.registerInputTool(agent)
+    const extensions = this.installLeadModuleCapabilities(agent)
     const policy = installLeadToolPolicy(agent, message => this.hostCtx.logger.warn(message), isCurrent)
     const release = typeof policy === 'function' ? policy : await policy
     if (release && isCurrent()) {
@@ -687,7 +770,7 @@ export class OrchestratorService extends TypertRemoteService {
       lockdown()
       configured = true
     } else release?.()
-    await Promise.all([teardown, initial])
+    await Promise.all([teardown, initial, extensions])
   }
 
   private registerInputTool(agent: Agent): void {
@@ -707,11 +790,55 @@ export class OrchestratorService extends TypertRemoteService {
     this.registerInputTool(agent)
     const core = requireInteractionCore(this.hostCtx)
     this.keep(agent, agent.ctx.tools.register(core.createUi))
-    this.registerWorkerGenuiGuidance(agent, core)
-    installCommonWorkerPolicy(this.hostCtx, agent, () => this.workerAllowlist(), () => this.presetSkills(agent),
-      dispose => this.keep(agent, dispose), core.genuiContext?.name)
-    await installStandardTools(this.hostCtx, agent, () => this.workerAllowlist().tools, dispose => this.keep(agent, dispose))
+    const keep = (dispose: () => unknown) => this.keep(agent, dispose)
+    installCommonWorkerPolicy(this.hostCtx, agent, () => this.workerAllowlist(), () => this.presetSkills(agent), keep)
+    registerModuleContext(this.hostCtx, agent, () => moduleTargets(this.moduleConfig().modules, 'worker'),
+      () => this.presetSkills(agent), keep)
+    await installStandardTools(this.hostCtx, agent, () => this.workerAllowlist().tools, keep)
     ready = true
+  }
+
+  private installLeadModuleCapabilities(agent: Agent): Promise<void> {
+    const keep = (dispose: () => unknown) => this.keep(agent, dispose)
+    const targets = () => moduleTargets(this.moduleConfig().modules, 'lead')
+    const skillNames = () => new Set(targets().flatMap(target => target.skills))
+    const skills = this.moduleSkills(skillNames)
+    this.installLeadSkills(agent, skills, skillNames, keep)
+    registerModuleContext(this.hostCtx, agent, targets, () => skills, keep, true)
+    const native = new Set([...leadToolAllowList(), 'skill', 'request_user_input'])
+    return installStandardTools(this.hostCtx, agent, () => new Set(targets().flatMap(target => target.tools)), keep, native, false)
+  }
+
+  private installLeadSkills(agent: Agent, skills: SkillRegistry, names: () => ReadonlySet<string>, keep: (dispose: () => unknown) => void): void {
+    const scoped = agent.ctx
+    let release: (() => unknown) | undefined
+    const tool = defineTool({
+      name: 'skill',
+      description: '加载当前主控模式允许的 Skill，使用「可用 Skill」中的完整名称。',
+      parameters: { name: { type: 'string', required: true } },
+      output: sharedJsonOutput,
+      execute: async ({ name }, exec) => {
+        if (exec.agent !== agent || !this.isLead(agent)) throw new Error('Skill 不在当前预设的白名单中')
+        const skill = await skills.get(name, skillLookup(this.hostCtx, agent, exec.signal))
+        if (!names().has(name) || !skill?.invocation.modelInvocable) throw new Error(`Skill ${name} 当前不可用`)
+        return toJson({ name: skill.name, provider: skill.provider, resourceBase: skill.resourceBase, content: skill.content })
+      },
+    })
+    const refresh = () => {
+      if (names().size && !release) {
+        release = scoped.tools.register(tool, { when: async ({ signal }) =>
+          this.isLead(agent) && (await skills.snapshot(skillLookup(this.hostCtx, agent, signal))).skills.some(skill => skill.invocation.modelInvocable),
+        })
+      } else if (!names().size && release) {
+        release()
+        release = undefined
+      }
+    }
+    refresh()
+    const off = this.hostCtx.on('loader/volatile-update', paths => { if (capabilityModulesChanged(paths)) refresh() })
+    const offBundles = this.hostCtx.on('orchestrator/bundle-modules-changed', refresh)
+    keep(() => { off(); offBundles(); release?.() })
+    installSkillHistoryPolicy(this.hostCtx, agent, () => skills, keep)
   }
 
   private presetSkills(agent: Agent): SkillRegistry | undefined {
@@ -719,19 +846,19 @@ export class OrchestratorService extends TypertRemoteService {
     return presets.serviceFor?.(agent, 'skills')
   }
 
-  private registerWorkerGenuiGuidance(agent: Agent, core: InteractionCore, localSkill?: ToolDefinition): void {
-    registerGenuiGuidance(agent, core, () => this.presetSkills(agent) ?? agent.ctx.get('skills'),
-      dispose => this.keep(agent, dispose), localSkill)
-  }
-
   private registerWorkerGenui(agent: Agent): void {
+    const scoped = agent.ctx
+    const keep = (dispose: () => unknown) => this.keep(agent, dispose)
+    const name = 'interaction:genui'
+    keep(scoped.systemPrompt.context({ name, order: 0, text: '' }))
+    keep(scoped.on('system-prompt/assemble', async (_assembly, { scope }, next) => {
+      const assembly = await next()
+      return scope === agent ? { ...assembly, contexts: assembly.contexts.filter(section => section.name !== name) } : assembly
+    }, { prepend: true }))
+    watchRuntimeGuidance(agent, name, () => '', keep)
     // An isolated skill registry owns both discovery and loading for its preset.
     const core = requireInteractionCore(this.hostCtx)
-    if (this.presetSkills(agent)) {
-      this.registerWorkerGenuiGuidance(agent, core)
-      return
-    }
-    const scoped = agent.ctx
+    if (this.presetSkills(agent)) return
     const skills = scoped.get('skills') as {
       register(skill: typeof core.genui & { provider: string }): () => void
     } | undefined
@@ -745,7 +872,6 @@ export class OrchestratorService extends TypertRemoteService {
     })
     if (localSkill) this.keep(agent, scoped.tools.register(localSkill))
     if (scoped.tools.get(core.createUi.name, agent) !== core.createUi) this.keep(agent, scoped.tools.register(core.createUi))
-    this.registerWorkerGenuiGuidance(agent, core, localSkill)
   }
 
   /** 全局工具可能晚注册；按变化刷新 agent 限制，作用域自身变动不重复挂载。 */
@@ -1171,14 +1297,17 @@ export class OrchestratorService extends TypertRemoteService {
       }
     }
 
-    // 快速 Worker 可能在 inbox 接受与此处收尾之间已提交终态；只补 queued -> running，不回滚终态。
+    // 派发已被接收。快速 Worker 如果已经结算，只补启动时间。
     const acceptedTask = this.taskById(task.id)
     const acceptedConv = this.conversationById(conv.id)
     if (acceptedTask && acceptedConv) {
       const now = timestamp()
-      const nextTask = acceptedTask.status === 'queued'
-        ? { ...acceptedTask, revision: acceptedTask.revision + 1, updatedAt: now, status: 'running' as const, startedAt: acceptedTask.startedAt ?? now }
-        : acceptedTask
+      let nextTask = acceptedTask
+      if (acceptedTask.status === 'queued') {
+        nextTask = { ...acceptedTask, revision: acceptedTask.revision + 1, updatedAt: now, status: 'running', startedAt: acceptedTask.startedAt ?? now }
+      } else if (!acceptedTask.startedAt) {
+        nextTask = { ...acceptedTask, revision: acceptedTask.revision + 1, startedAt: acceptedTask.createdAt }
+      }
       const nextConv = acceptedConv.state === 'provisioning' ? startConversation(acceptedConv, now) : acceptedConv
       if (nextTask !== acceptedTask || nextConv !== acceptedConv) await this.putPair(nextConv, nextTask)
       conv = nextConv

@@ -18,6 +18,9 @@ importers:
       temporal-polyfill:
         specifier: 1.0.7
         version: 1.0.7
+      yaml:
+        specifier: 2.9.1
+        version: 2.9.1
       zod:
         specifier: 4.4.3
         version: 4.4.3

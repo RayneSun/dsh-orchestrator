@@ -75,6 +75,18 @@ function harness() {
 }
 
 describe('Worker 轮次结束结算', () => {
+  it('派发交接期间快速结算的任务仍记为已启动', async () => {
+    const f = harness()
+    f.service.deliverToWorker.mockImplementationOnce(async (_sessionId: string, taskId: string) => {
+      const queued = f.tasks.get(taskId)!
+      f.tasks.set(taskId, { ...queued, status: 'failed', endedAt: queued.createdAt })
+    })
+    await expect(f.call('dispatch', { conversationId: 'conversation', subject: '新需求', prompt: '快速任务' },
+      { session: { id: 'lead' } })).resolves.toMatchObject({ ok: true })
+    const [accepted] = [...f.tasks.values()].filter(task => task.id !== f.task.id)
+    expect(accepted).toMatchObject({ status: 'failed', startedAt: accepted.createdAt })
+  })
+
   it('已创建定时任务的派发轮次仍须提交自己的终态', async () => {
     const fixture = harness()
     fixture.scheduleList.mockResolvedValue([{ id: 'schedule' }])
@@ -200,7 +212,7 @@ describe('Worker 目录与恢复', () => {
     f.conversations.set(saved.id, saved)
     f.tasks.set(f.task.id, { ...f.task, status: 'input_required', pendingRequests: [{ requestId: 'old', title: '旧问题' }] })
     f.service.workerCatalog = new WorkerCatalog([{ ...definition, enabled: false }])
-    const args = { conversationId: saved.id, subject: '继续设计', prompt: '完成设计稿' }
+    const args = { conversationId: saved.id, subject: '继续设计', prompt: '  完成设计稿\n\n    用户原文\n' }
     const parent = { session: { id: 'lead' } }
 
     await f.call('recoverRuntimeState')
@@ -222,7 +234,9 @@ describe('Worker 目录与恢复', () => {
       type: definition.type, preset: definition.preset, childSessionId: saved.childSessionId, workspaceDir: saved.workspaceDir,
     })
     expect(f.service.withAgent).toHaveBeenCalledWith(saved.childSessionId, expect.any(Function))
-    expect(f.service.deliverToWorker).toHaveBeenCalledWith(saved.childSessionId, expect.any(String), expect.any(String), expect.any(String))
+    const taskId = f.conversations.get(saved.id)?.activeTaskId
+    expect(f.tasks.get(taskId!)?.prompt).toBe(args.prompt)
+    expect(f.service.deliverToWorker).toHaveBeenCalledWith(saved.childSessionId, taskId, `# 任务\n${args.prompt}`, expect.any(String))
     expect(f.service.createWorkerAgent).not.toHaveBeenCalled()
   })
 

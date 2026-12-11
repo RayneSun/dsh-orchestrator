@@ -5,7 +5,8 @@ import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { commonWorkerCoreTools, commonWorkerToolNames } from '../capabilities.ts'
-import type { WorkerModules } from './modules.ts'
+import { capabilityModulesChanged, type ModuleTarget } from './modules.ts'
+import { moduleContextName, skillLookup } from './module-context.ts'
 import type { SkillRegistry } from './skills.ts'
 import { isWorkerReportTool } from './tools.ts'
 
@@ -13,12 +14,11 @@ const ownCoreTools = new Set<string>(commonWorkerCoreTools)
 const defaultTools = new Set(commonWorkerToolNames)
 const contexts = new Set([
   'working-directory:current', 'sandbox:policy', 'approval:policy', 'subagent:delegation',
-  'orchestrator:managed-worker-tools',
+  'orchestrator:managed-worker-tools', moduleContextName,
 ])
-const retiredSkillText = '该 Skill 在当前通用执行中已不可用。'
+const retiredSkillText = '该 Skill 在当前预设中已不可用。'
 
-export function commonWorkerAllowlist(modules: WorkerModules = {}) {
-  const active = Object.values(modules).filter(module => module.enabled)
+export function commonWorkerAllowlist(active: readonly ModuleTarget[] = []) {
   return {
     tools: new Set([...defaultTools, ...active.flatMap(module => module.tools)]),
     skills: new Set(active.flatMap(module => module.skills)),
@@ -32,10 +32,10 @@ export function permitsCommonWorkerTool(allowlist: Allowlist, name: string, defi
 }
 
 export function installCommonWorkerPolicy(host: Context, agent: Agent, allowlist: () => Allowlist,
-  registry: () => SkillRegistry | undefined, keep: (dispose: () => unknown) => void, genuiContextName?: string) {
+  registry: () => SkillRegistry | undefined, keep: (dispose: () => unknown) => void) {
   const scoped = agent.ctx
   const tools = scoped.tools
-  const approvesContext = (name: string) => contexts.has(name) || name === genuiContextName
+  const approvesContext = (name: string) => contexts.has(name)
   let release: (() => unknown) | undefined
   let signature = ''
   let refreshing = false
@@ -58,8 +58,9 @@ export function installCommonWorkerPolicy(host: Context, agent: Agent, allowlist
   const offTools = host.on('tools/change', refresh)
   keep(() => { offTools(); release?.() })
   keep(host.on('loader/volatile-update', paths => {
-    if (paths.some(([key]) => key === 'workerModules')) refresh()
+    if (capabilityModulesChanged(paths)) refresh()
   }))
+  keep(host.on('orchestrator/bundle-modules-changed', refresh))
 
   keep(tools.guard(exec => exec.agent === agent
     && !permitsCommonWorkerTool(allowlist(), exec.name, tools.get(exec.name, agent, exec.toolSet))
@@ -76,28 +77,26 @@ export function installCommonWorkerPolicy(host: Context, agent: Agent, allowlist
       shadowed.add(section.name)
     }
     return { ...current, contexts: current.contexts.filter(section => approvesContext(section.name)) }
-  }))
+  }, { prepend: true }))
 
+  installSkillHistoryPolicy(host, agent, registry, keep, approvesContext)
+}
+
+export function installSkillHistoryPolicy(host: Context, agent: Agent, registry: () => SkillRegistry | undefined,
+  keep: (dispose: () => unknown) => void, approvesContext?: (name: string) => boolean): void {
+  const scoped = agent.ctx
   let previousSkills: string | undefined
   let checkedThrough = -1
   keep(scoped.on('agent/pre-step', async ({ agent: owner, turn, step, signal }, next) => {
     const decision = await next()
     if (owner !== agent || decision.kind !== 'enter') return decision
-    const skills = new Set<string>()
-    if (tools.get('skill', agent)) {
-      skills.add('genui')
-      if (allowlist().skills.size) {
-        const directory = host.get('workingDirectory') as { get(session: Agent['session']): string } | undefined
-        const snapshot = await registry()?.snapshot({ scope: agent, cwd: directory?.get(agent.session) ?? agent.session.header.cwd, signal })
-        const allowed = allowlist().skills
-        for (const skill of snapshot?.skills ?? []) if (allowed.has(skill.name)) skills.add(skill.name)
-      }
-    }
+    const snapshot = scoped.tools.get('skill', agent) ? await registry()?.snapshot(skillLookup(host, agent, signal)) : undefined
+    const skills = new Set(snapshot?.skills.map(skill => skill.name) ?? [])
     const allowedSkill = (name: string) => skills.has(name)
     const excluded = (source: { kind: string }) => {
       if (source.kind === 'skill-invocation') return !allowedSkill((source as { name?: string }).name ?? '')
       if (source.kind === 'skill-catalog') return (source as { entries?: Array<{ name: string }> }).entries?.some(skill => !allowedSkill(skill.name))
-      return source.kind === 'plugin' || source.kind.startsWith('plugin:')
+      return !!approvesContext && (source.kind === 'plugin' || source.kind.startsWith('plugin:'))
     }
     const signature = [...skills].sort().join(',')
     const changed = previousSkills !== signature
@@ -125,7 +124,7 @@ export function installCommonWorkerPolicy(host: Context, agent: Agent, allowlist
       if (event?.type !== 'user/message') continue
       const source = event.data.source as { kind: string } & ContextFormed
       const oldSections = source.kind === 'runtime-context' && source.form === 'snapshot' ? source.sections : undefined
-      const sections = oldSections?.filter(section => approvesContext(section.name))
+      const sections = approvesContext ? oldSections?.filter(section => approvesContext(section.name)) : undefined
       if (excluded(source) || sections?.length === 0 && oldSections.length) {
         agent.session.append('system/message', { turn, step, message: createSystemMessage('') }, intent)
       } else if (sections && sections.length !== oldSections.length) {

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
 import { defineConfig } from 'tsdown'
 
 const require = createRequire(import.meta.url)
@@ -9,6 +10,10 @@ const pkg = require('./package.json') as {
 }
 
 const deepseekExternal = /^@deepseek-ai\//
+const yamlBrowser = {
+  name: 'yaml-browser-entry',
+  resolveId: (id: string) => id === 'yaml' ? join(dirname(require.resolve('yaml/package.json')), 'browser/index.js') : null,
+}
 // FullCalendar 官方 CSS 以字符串内联，沿用客户端现有 adoptStyles 注入机制。
 const CSS_TEXT_PREFIX = '\0css-text:'
 const cssText = {
@@ -79,12 +84,12 @@ export default defineConfig([
     sourcemap: false,
     clean: false,
     splitting: false,
-    plugins: [cssText],
+    plugins: [cssText, yamlBrowser],
     // DSH Web 只注入 dsh.client.inject 中的包；Zod 必须内联进 closure。
     deps: {
       neverBundle: [...clientInject, /^react($|\/)/, /^react-dom($|\/)/],
-      alwaysBundle: [/^zod($|\/)/, /^@fullcalendar\//, /^@full-ui\//, /^temporal-polyfill($|\/)/],
-      onlyBundle: [/^zod($|\/)/, /^@fullcalendar\//, /^@full-ui\//, /^temporal-/],
+      alwaysBundle: [/^(zod|yaml)($|\/)/, /^@fullcalendar\//, /^@full-ui\//, /^temporal-polyfill($|\/)/],
+      onlyBundle: [/^(zod|yaml)($|\/)/, /^@fullcalendar\//, /^@full-ui\//, /^temporal-/],
     },
     outputOptions: {
       entryFileNames: 'client.js',

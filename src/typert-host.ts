@@ -25,6 +25,11 @@ export const TYPERT = {
         name: 'checkWorkerTools',
         signature: 'checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult>',
         tags: [],
+      }, {
+        kind: 'method' as const,
+        name: 'capabilityCatalog',
+        signature: 'capabilityCatalog(request: CapabilityCatalogRequest): Promise<CapabilityCatalog>',
+        tags: [],
       }],
       types: [],
     }],

@@ -74,9 +74,8 @@ describe('Orchestrator agent presets', () => {
     const prefix = String((persona!.config as { prefix: string }).prefix)
     expect(prefix).not.toMatch(/task_(running|completed|failed|todo)/)
     expect(prefix).toContain('工作区')
-    // 安全边界
-    expect(prefix).toContain('系统阻碍')
-    expect(prefix).toContain('request_user_input')
+    expect(prefix).toContain('用户个人文件和系统缓存绝不擅自删除')
+    expect(prefix).not.toContain('request_user_input')
     expect(prefix).toContain('subagent')
     expect(prefix).not.toContain('禁止再派生')
   })
