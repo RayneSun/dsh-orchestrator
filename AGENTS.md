@@ -22,28 +22,24 @@
 - `npm pack`/缓存写 `~/.npm` 会 EPERM，必须：`export npm_config_cache=/private/tmp/dsh-orchestrator-npm-cache`。
 - 插件安装到 profile 必须用 **tgz 绝对路径**（相对路径会被 pnpm 误判为 GitHub 简写）；先 remove 再 add，仅重启不会更新 bundle。
 
-## 标准发布流程
+## 正式发包
 
-先更新 package.json、README 和接口文档的版本，再执行以下门禁。保存本地版本标记时，完成检查后使用中文 commit 与 annotated tag。实际打包、安装、推送和发布按用户授权执行。
+1. 日常开发在 `alpha` 提交并同步。正式发包前核对工作区、`origin/main`、上一正式版本、远端标签、GitHub Release 和私有 Verdaccio。把已同步的 `alpha` 合入最新 `main`，按用户授权确认本次版本。确认后在 `main` 更新 `package.json`、README、AGENTS、受影响的接口文档和发布说明。
+2. 预检凭据泄露、待发布改动和包内容。两套类型检查、全量测试和构建可并行，包清单检查在构建后运行。同一源码和依赖快照的检查执行一遍。
 
 ```bash
 ./node_modules/.bin/tsc -p tsconfig.json --noEmit
 ./node_modules/.bin/tsc -p tsconfig.client.json --noEmit
-./node_modules/.bin/vitest run        # 以当前全量用例为准
-./node_modules/.bin/tsdown            # 应无弃用警告
+./node_modules/.bin/vitest run
+./node_modules/.bin/tsdown
 export npm_config_cache=/private/tmp/dsh-orchestrator-npm-cache
-node scripts/verify-packaging.mjs     # 校验 tgz 只含运行所需 lib/、cordis.patch.yml 等
-npm pack --pack-destination dist      # 产物 dist/cmjt-dsh-orchestrator-<version>.tgz
+node scripts/verify-packaging.mjs
 ```
 
-- **Release 文档与通知门禁**：
-  1. 每次 push/release 前，用 `git status`、工作区 diff 及上一 release/tag 以来的提交清单核对改动，确保 README、AGENTS 和受影响的现行文档已同步。部署完成后更新部署文档中的版本、归档和回滚点。
-  2. GitHub Release 正文必须逐一列出本次重要改动，尤其是用户可见功能、行为变化、协议/字段、兼容性、配置与依赖变化；每项一句话，写清影响，不只贴 commit 标题。
-  3. 两处发布与验证全部完成后，另给一条可直接发群的简短通知：只面向用户/下游，每个重要改动点用一句话概括；纯内部重构、测试、格式整理、构建细节和无外部影响的杂项不写入群通知。
-
-安装到 3080 容器的 Web profile 后，使用 `scripts/start-dsh-web-container.sh --restart` 启动。归档路径使用容器内的绝对路径，安装前备份原 profile 和编排存储。
-
-验证要在**新会话**里做；旧会话可能有历史脏数据。
+3. 正式 `npm pack --pack-destination dist` 执行一次，记录 `dist/cmjt-dsh-orchestrator-<version>.tgz` 的绝对路径和摘要。包内须有已编译的 `lib/`、`cordis.patch.yml` 和运行所需提示词。提交 `main` 并创建本次 `v<version>` annotated tag，明确推送 `main` 和这个 tag。
+4. GitHub Release 和 `npm publish <tgz绝对路径> --registry http://36.138.53.195:4873/` 使用同一原始归档，独立时并行。Release 附 tgz 和 `docs/board-api.md`，可按需附接口差异文档。发布说明逐项写明用户可见变更及兼容、协议、配置和依赖影响。
+5. 核对 GitHub Release 的标签和资产，使用 `npm view @cmjt/dsh-orchestrator@<version> version dist --registry http://36.138.53.195:4873/` 核对精确版本。渠道提供摘要时直接核对元数据。任一渠道失败，留存原包并只补发缺失渠道。常规发包使用新版本号，远端历史版本保留。
+6. 双渠道验证后，保留运行中和回滚仍引用的包，清理本地无引用的冗余归档，并给出可转发的用户侧变更摘要。3080 部署单独授权，按[部署与回滚](docs/deployment.md)执行。
 
 ## 当前平台要点（0.2.2-rc.1；包含早期 rc.2 行为）
 
@@ -201,4 +197,3 @@ Lead 派发的 `task_running`、`task_completed`、`task_failed` 共用受管轮
 
 - README.md：用户面说明，发版时随版本号更新。
 - [看板接口](docs/board-api.md)、[能力模块](docs/capability-modules.md)和[当前部署与回滚](docs/deployment.md)。
-- **正式发版清单（用户授权后）**：先更新版本与文档 → host/client typecheck + 全量测试 → build + verify:packaging → `npm pack` → 中文 commit + annotated tag（若对应标记已存在且内容未变则复用）→ push dev 与对应 tag → `gh release create` 附构建产物 tgz（包含已编译的 `lib/`）和 `board-api.md` → 将同一包安装到 Web profile，按部署文档重启并验证 3080。同步在私有 npm 源执行 `npm publish --registry http://36.138.53.195:4873/`，用 `npm view @cmjt/dsh-orchestrator --registry http://36.138.53.195:4873/` 验证。两个渠道使用同一次 `npm pack` 的产物，校验值应一致。
