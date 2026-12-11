@@ -2,7 +2,7 @@
 
 DSH 主控助理编排插件，也是一个开箱即用的个人助理能力包。Lead 主会话只负责理解需求、维护路由卡、派发任务和转述结果；持久子会话保存完整执行上下文，每次派发对应一条 TaskRun。
 
-当前版本 **0.3.25**，包名为 **`@cmjt/dsh-orchestrator`**。与 Interaction Core 配套部署。现有 domain v3 的会话、任务和日程继续读取，旧问题与卡片按只读历史展示。
+当前版本 **0.4.0**，包名为 **`@cmjt/dsh-orchestrator`**。与 Interaction Core 0.2.x 配套部署。现有 domain v3 的会话、任务和日程继续读取，旧问题与卡片按只读历史展示。
 
 - [看板数据接口](docs/board-api.md)
 - [能力模块配置与 YAML 导入](docs/capability-modules.md)
@@ -33,7 +33,7 @@ DSH 主控助理编排插件，也是一个开箱即用的个人助理能力包�
 
 Web 部署使用以下能力：
 
-- `dsh-interaction-core@^0.1.8`：独立安装的配套插件，负责问答、媒体、GenUI 和只读展示授权。随包能力模板以配套归档实际包含的 YAML 为准。
+- `dsh-interaction-core@^0.2.0`：独立安装的配套插件，负责问答、媒体、GenUI 和只读展示授权。随包能力模板以配套归档实际包含的 YAML 为准。
 - `@fullcalendar/react@7.1.5`：日程页的 Breezy / Indigo 月历与跨天色条布局；React 运行时使用宿主，日历与样式内联进 client bundle。
 
 内置 common 使用 `danger-full-access`，Lead 文件工具继续遵守会话沙箱。Lead 的固定清单只限制继承工具，第三方在会话作用域直接注册的能力由宿主控制。
@@ -86,7 +86,14 @@ Web 部署使用以下能力：
 
 要求接收方已安装 DSH `0.2.2-rc.1` 或更高版本，并且使用 Web profile。
 
-运行 `pnpm pack:dist` 将安装包生成到 `dist/`。安装前备份 Web profile 和编排存储，使用配套验收过的归档。当前版本组合、安装命令和回滚步骤见[部署文档](docs/deployment.md)。
+先备份 Web profile 和编排存储，再按顺序安装两个插件。
+
+```sh
+dsh plugin --profile web add dsh-interaction-core@0.2.0 --registry http://36.138.53.195:4873/
+dsh plugin --profile web add @cmjt/dsh-orchestrator@0.4.0 --registry http://36.138.53.195:4873/
+```
+
+也可从各自的 GitHub Release 下载配套 tgz，并使用绝对路径安装。升级和回滚步骤见[部署文档](docs/deployment.md)。
 
 ## 本地开发
 

@@ -1,8 +1,8 @@
-# dsh-orchestrator 任务看板数据接口（v0.3.25）
+# dsh-orchestrator 任务看板数据接口（v0.4.0）
 
 > 面向下游（移动端 App）开发者。本文档描述 DSH Orchestrator 插件在 DSH Web（默认 `http://127.0.0.1:3080`）中暴露的任务看板数据结构、状态定义、同步机制与展示建议。
 
-任务通过 `pendingRequests` 投影待答，通过 `uiRef` 引用 Interaction Core 的展示。当前配套版本见 [部署与回滚](deployment.md)。
+任务通过 `pendingRequests` 投影待答，通过 `uiRef` 引用 Interaction Core 的展示。0.4.0 与 Interaction Core 0.2.x 配套使用，安装方式见 [README](../README.md)。
 
 ## 1. 接入方式
 

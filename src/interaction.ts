@@ -36,7 +36,7 @@ export function requireInteractionCore(ctx: Context): InteractionCore {
   const core = ctx.get('dshMasterInteraction') as InteractionCore | undefined
   if (!core || typeof core.createRequestUserInput !== 'function'
     || typeof core.subscribe !== 'function' || typeof core.grantDisplay !== 'function') {
-    throw new Error('Orchestrator 需要 Interaction Core 0.1.8 的提问与跨会话展示授权服务')
+    throw new Error('Orchestrator 需要 Interaction Core 0.2.x 的提问与跨会话展示授权服务')
   }
   return core
 }

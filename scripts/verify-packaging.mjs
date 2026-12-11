@@ -35,6 +35,7 @@ for (const forbiddenDependency of [
   '@milkuovo/dsh-computer-use',
   '@wxg-prc-cpg/browser-skill-dsh-plugin',
   '@zhengjunyao/dsh-qqmail',
+  'dsh-interaction-core',
 ]) {
   if (pkg.dependencies?.[forbiddenDependency]) {
     fail(`removed or host-owned dependency is still declared: ${forbiddenDependency}`)
@@ -43,8 +44,10 @@ for (const forbiddenDependency of [
 for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
   if (pkg[field]?.['@cmjt/dsh-personal-memory']) fail(`${field} still declares the removed personal memory package`)
 }
-if (pkg.peerDependencies?.['dsh-interaction-core'] !== '^0.1.8' || !pkg.dsh.client.inject.includes('dsh-interaction-core')) {
-  fail('Interaction Core ^0.1.8 must be installed as a companion plugin and injected into the Web client')
+if (pkg.peerDependencies?.['dsh-interaction-core'] !== '^0.2.0'
+  || pkg.peerDependenciesMeta?.['dsh-interaction-core']?.optional !== true
+  || !pkg.dsh.client.inject.includes('dsh-interaction-core')) {
+  fail('Interaction Core ^0.2.0 must be installed as a companion plugin and injected into the Web client')
 }
 
 const client = read('lib/client.js').trimStart()

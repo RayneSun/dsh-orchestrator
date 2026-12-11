@@ -1,10 +1,10 @@
 # AGENTS.md — dsh-orchestrator 开发指引
 
-面向接管本仓库的 AI 编码助手。读完本文件再动手。当前仓库版本 0.3.25，文档入口见 [README.md](README.md)。
+面向接管本仓库的 AI 编码助手。读完本文件再动手。当前仓库版本 0.4.0，文档入口见 [README.md](README.md)。
 
 ## 项目是什么
 
-`@cmjt/dsh-orchestrator`：DSH（DeepSeek Harness，最低 `0.2.2-rc.1`）的编排插件。
+`@cmjt/dsh-orchestrator`：DSH（DeepSeek Harness，最低 `0.2.2-rc.1`）的编排插件。同一个 profile 需要先安装并启用 `dsh-interaction-core@^0.2.0`。
 
 - **Lead**（主会话，预设 `may-orchestrator-lead`）：理解需求、路由、派发、转发结果。继承工具使用 `capabilities.ts` 生成的封闭 allow。完整 persona 排除普通系统提示段，自身挂载编排和 Core 提问工具。
 - **Worker**（持久**根会话**，预设 `may-orchestrator-worker`）：执行任务。由 `agents.create` 创建，与主会话同为一等会话，可使用原生日程。通用执行采用内置与启用模块的工具和 Skill 白名单，问答及展示由 Interaction Core 提供。专用 Worker 依自己的预设装配。
