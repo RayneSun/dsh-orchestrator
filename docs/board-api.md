@@ -1,4 +1,4 @@
-# dsh-orchestrator 任务看板数据接口（v0.3.25-alpha.21）
+# dsh-orchestrator 任务看板数据接口（v0.3.25-alpha.22）
 
 > 面向下游（移动端 App）开发者。本文档描述 DSH Orchestrator 插件在 DSH Web（默认 `http://127.0.0.1:3080`）中暴露的任务看板数据结构、状态定义、同步机制与展示建议。
 
@@ -184,10 +184,10 @@ task_failed         { header?, progressNote?, error: string ★, reasonCode? }  
 task_todo           { create?: ScheduleNew[], update?: ScheduleUpdate[] }   日程 CRUD，与任务状态无关
 ```
 
-- 专项工具及其模型可见的使用说明只对 Lead 派发的当前受管轮次开放。
+- 专项工具及「任务上报」提示词只对 Lead 派发的当前受管轮次开放。Worker 开工和关键进展时用 `task_running` 更新看板，准备好制品、展示卡和待办更新后单独提交终态。
 - Core 请求处于待答时，Host 投影 `input_required`。
 - Task 终态落盘时关闭该代次的 Core 交互，避免 RC1 同一工具批次的后续调用留下待答。领域提交成功后结束本轮，同一轮次的同一终态报告可幂等重试。
-- `task_todo` 由 Worker 配置启用，返回最新 `todos`，无任务状态迁移。
+- `task_todo` 由 Worker 配置启用，返回最新 `todos`，无任务状态迁移。其提示词说明用户待办、内部步骤和会话原生日程的各自用途。
 - `reasonCode`：`permission_denied / configuration / dependency / network / resource / runtime`。
 
 ## 7. 状态映射与展示

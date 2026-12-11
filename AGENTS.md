@@ -1,6 +1,6 @@
 # AGENTS.md — dsh-orchestrator 开发指引
 
-面向接管本仓库的 AI 编码助手。读完本文件再动手。当前仓库版本 0.3.25-alpha.21，文档入口见 [README.md](README.md)。
+面向接管本仓库的 AI 编码助手。读完本文件再动手。当前仓库版本 0.3.25-alpha.22，文档入口见 [README.md](README.md)。
 
 ## 项目是什么
 
@@ -146,7 +146,7 @@ npm pack --pack-destination dist      # 产物 dist/cmjt-dsh-orchestrator-<versi
 - dispatch 返回给 Lead 的只需 `conversationId`（后续复用）；不要返回 taskId/childSessionId。
 - list/get 的输出做投影（leadTools/listWorkflows），不要把整条数据库记录给模型。
 - roster required context 每工作流一行（含 Worker 类型）：会话 ID/状态/标题 + 当前或最近需求、任务状态与进展/结果 + 更新时间和日程摘要；动态文本每次渲染实时读取任务记录，不使用 outline 主题链。看板（Board.tsx）可以展示更多内部字段，但不要在主会话输出内部概念。
-- 固定提示词在 `prompts/lead.md` 和 `prompts/worker.md`。派发正文由 `messages.ts` 的 `workerPrompt`（正常）和 `revisionPrompt`（改单）生成。
+- 固定提示词在 `prompts/lead.md` 和 `prompts/worker.md`。`messages.ts` 的 `workerPrompt` 追加任务上报附言，`revisionPrompt` 复用同一正文。`workers/tools.ts` 按本轮实际可用工具装配「任务上报」及待办小节。
 
 ### Lead 行为约束（prompts/lead.md）
 

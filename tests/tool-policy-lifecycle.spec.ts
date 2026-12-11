@@ -424,6 +424,7 @@ targets:
   const set = vi.fn(), select = vi.fn(), recompose = vi.fn()
   let binding = { type: 'common', preset: WORKER_PRESET }
   let composed = WORKER_PRESET
+  let specialistOwnsSkills = false
   Object.assign(f.agent.session.header, { agentPreset: composed })
   const service = Object.create(OrchestratorService.prototype)
   Object.assign(service, {
@@ -436,7 +437,7 @@ targets:
     hostCtx: {
       agentPresets: {
         composedPreset: () => composed, resolve: async (id: string) => ({ id }), select, recompose,
-        serviceFor: () => composed === WORKER_PRESET ? service.workerSkills() : undefined,
+        serviceFor: () => composed === WORKER_PRESET || specialistOwnsSkills ? service.workerSkills() : undefined,
       },
       get: (name: string) => name === 'permissionPresets' ? { set } : name === 'dshMasterInteraction' ? core : f.ctx.get(name),
       on: f.ctx.on.bind(f.ctx), logger: { warn: vi.fn() },
@@ -472,6 +473,7 @@ targets:
   expect(f.ctx.tools.schemas(f.agent, idleTools).map(tool => tool.name).sort())
     .toEqual(['bash', 'create_ui', 'read', 'request_user_input', 'schedule_create', 'skill', 'subagent', 'todo_write', 'write'])
   expect(await workerContext(idleTools)).not.toContain('# 生成式 UI')
+  expect(await workerContext(idleTools)).not.toContain('# 任务上报')
   documents = [{ yaml, enabled: ['worker'] }]
   expectModuleGenui(await workerContext(idleTools))
   idleTools.dispose()
@@ -485,7 +487,11 @@ targets:
   expect(taskNames(commonTools)).toContain('task_todo')
   expect(f.ctx.tools.schemas(f.agent, commonTools).map(tool => tool.name)).toContain('request_user_input')
   const managedContext = await workerContext(commonTools)
-  expect(managedContext).toContain('`task_todo`：创建或更新需要用户本人推进')
+  expect(managedContext).toContain('## 用户待办和日程')
+  expect(managedContext).toContain('`task_todo` 只登记需要用户本人推进的事')
+  expect(managedContext).toContain('自己的执行步骤用 `todo_write` 管理')
+  expect(managedContext).toContain('原生日程 `schedule_create`')
+  expect(managedContext).toContain('用户已完成的事项跳过')
   expectModuleGenui(managedContext)
   documents = [{ yaml, enabled: [] }]
   expect(await workerContext(commonTools)).not.toContain('# 生成式 UI')
@@ -536,7 +542,7 @@ targets:
     tracker.enter(message.id)
     const tools = await resolveTools()
     expect(taskNames(tools)).toEqual([])
-    expect(renderContextSnapshot(await f.ctx.systemPrompt.assemble({ scope: f.agent, toolSet: tools }))).not.toContain('# 任务工具')
+    expect(renderContextSnapshot(await f.ctx.systemPrompt.assemble({ scope: f.agent, toolSet: tools }))).not.toContain('# 任务上报')
     expect((await execute(tools, turn, String(turn))).results[0].result.isError).toBe(true)
     tools.dispose()
   }
@@ -554,11 +560,15 @@ targets:
     expect.objectContaining({ name: 'task_running' }),
   ])
   const guidance = renderContextSnapshot(assembly)
-  expect(guidance).toContain('# 任务工具\n\n- `task_running`：受管派发开始时上报一次')
-  expect(guidance).toContain('- `task_completed`：目标达成后，由当前 Worker 调用本工具提交终态')
-  expect(guidance).toContain('artifacts 填制品路径')
-  expect(guidance).toContain('将返回的 uiRef 填入同名字段')
-  expect(guidance).toContain('- `task_failed`：确定任务无法完成时，调用本工具提交失败终态')
+  expect(guidance.match(/^# 任务上报$/gm)).toHaveLength(1)
+  expect(guidance).toContain('任务是否结算，以你成功调用 `task_completed` 或 `task_failed` 为准')
+  expect(guidance).toContain('最后单独提交终态')
+  expect(guidance).toContain('- `task_running`。开工先报一次')
+  expect(guidance).toContain('关键文件放在 `artifacts`，使用子工作区相对路径')
+  expect(guidance).toContain('填入 `create_ui` 返回的 `uiRef`')
+  expect(guidance).toContain('- `task_failed`。任务目标确实未达成时')
+  expect(guidance).toContain('填写对应的 `reasonCode`')
+  expect(guidance).not.toContain('## 用户待办和日程')
   expect(guidance).not.toContain('task_todo')
   expect(await preStep(3, 1)).toHaveProperty('startsRequestSeries', true)
   previousTools = assembly.tools
@@ -572,6 +582,19 @@ targets:
   expect(service.reportFromWorker).toHaveBeenCalledWith('completed', { result: '完成' }, 'lead', tracker.active(), expect.objectContaining({ signal: expect.any(AbortSignal) }))
   tracker.finish(3)
   expect(await preStep(4, 1)).toHaveProperty('startsRequestSeries', true)
+
+  specialistOwnsSkills = true
+  await service.configureWorker(f.agent)
+  const specialist = service.workerExecutions.get('lead')
+  specialist.enqueue(message.id, 'specialist-task')
+  specialist.start(5)
+  specialist.claim(message, 5, new Date().toISOString())
+  const withoutGenui = await resolveTools()
+  expect(f.ctx.tools.schemas(f.agent, withoutGenui).map(tool => tool.name)).not.toContain('create_ui')
+  const guidanceWithoutGenui = await workerContext(withoutGenui)
+  withoutGenui.dispose()
+  expect(guidanceWithoutGenui).toContain('`task_completed`')
+  expect(guidanceWithoutGenui).not.toMatch(/create_ui|展示卡/)
 
   binding = { type: 'removed', preset: 'design-agent' }
   await expect(service.configureWorker(f.agent)).rejects.toThrow('Worker 类型不可用')

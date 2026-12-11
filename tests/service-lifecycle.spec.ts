@@ -1,9 +1,14 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { workerExecutionFixture } from './helpers/worker-execution.ts'
 import { WorkerCatalog, WORKER_PRESET } from '../src/workers/catalog.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { OrchestratorService } from '../src/service.ts'
 import { activateConversation } from '../src/state-machine.ts'
 import { createConversation, createTask, taskSchema, taskTodoInputSchema, type ConversationRecord, type TaskRecord } from '../src/types.ts'
+
+const dispatchReminder = '本次任务由主控分发，你需要积极使用 `task_*` 工具汇报进度及最终结果。'
 
 it('创建 Worker 时先挂载预设，而不只写入 session header', async () => {
   const mount = vi.fn(async () => ({ id: 'may-orchestrator-worker' }))
@@ -186,6 +191,24 @@ describe('日程先校验再写入', () => {
 })
 
 describe('Worker 目录与恢复', () => {
+  it('首次派发保留需求正文并追加上报提醒', async () => {
+    const f = harness()
+    const cwd = await mkdtemp(join(tmpdir(), 'dsho-dispatch-'))
+    const args = { subject: '测试派发', prompt: '  完成任务\n\n    保留原文\n', workspaceName: 'dispatch-test' }
+    f.service.createWorkerAgent = vi.fn()
+    try {
+      const result = await f.call('dispatch', args, { session: { id: 'lead', header: { cwd } } })
+      expect(result).toMatchObject({ ok: true, conversationId: expect.any(String) })
+      const conv = f.conversations.get(result.conversationId)!
+      expect(f.tasks.get(conv.activeTaskId!)?.prompt).toBe(args.prompt)
+      expect(f.service.deliverToWorker).toHaveBeenCalledExactlyOnceWith(
+        conv.childSessionId, conv.activeTaskId, `# 任务\n${args.prompt}\n\n${dispatchReminder}`, expect.any(String),
+      )
+    } finally {
+      await rm(cwd, { recursive: true, force: true })
+    }
+  })
+
   it('复用省略 type 与显式 common 都沿用已有工作区和会话', async () => {
     const f = harness()
     for (const type of [undefined, 'common']) {
@@ -236,7 +259,9 @@ describe('Worker 目录与恢复', () => {
     expect(f.service.withAgent).toHaveBeenCalledWith(saved.childSessionId, expect.any(Function))
     const taskId = f.conversations.get(saved.id)?.activeTaskId
     expect(f.tasks.get(taskId!)?.prompt).toBe(args.prompt)
-    expect(f.service.deliverToWorker).toHaveBeenCalledWith(saved.childSessionId, taskId, `# 任务\n${args.prompt}`, expect.any(String))
+    expect(f.service.deliverToWorker).toHaveBeenCalledWith(
+      saved.childSessionId, taskId, `# 任务\n${args.prompt}\n\n${dispatchReminder}`, expect.any(String),
+    )
     expect(f.service.createWorkerAgent).not.toHaveBeenCalled()
   })
 
@@ -289,6 +314,9 @@ describe('改单写入恢复', () => {
     expect(f.tasks.get('task')?.status).toBe('interrupted')
     expect(f.conversations.get('conversation')?.activeTaskId).not.toBe('task')
     expect(f.service.deliverToWorker).toHaveBeenCalledTimes(1)
+    const revisedText = f.service.deliverToWorker.mock.lastCall?.[2]
+    expect(revisedText).toMatch(/^需求已变更，旧任务已停止/)
+    expect(revisedText).toContain(`# 任务\n${args.prompt}\n\n${dispatchReminder}`)
   })
 })
 

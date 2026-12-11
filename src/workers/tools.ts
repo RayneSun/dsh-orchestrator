@@ -20,27 +20,26 @@ const reports = [
     status: 'running',
     parameters: TASK_RUNNING_TOOL_PARAMETERS,
     description: '更新当前任务的看板进展。',
-    guidance: '受管派发开始时上报一次，之后在关键步骤更新看板进展。等待用户答复时仍可更新进展。',
+    guidance: '开工先报一次，在取得关键进展、发现重要阻碍或进入等待时补报。`header` 用 8 字以内的短标题，`progressNote` 用一句话说清实际进展。',
   },
   {
     name: 'task_completed',
     status: 'completed',
     parameters: TASK_COMPLETED_TOOL_PARAMETERS,
     description: '提交当前任务的成功结果并结束本轮。',
-    guidance: '目标达成后，由当前 Worker 调用本工具提交终态，普通回复无法结算派发。提交前准备好结果和制品，result 写正文，artifacts 填制品路径。需要交付展示卡片时，将返回的 uiRef 填入同名字段。结算成功即结束本轮，由 Lead 交付。',
+    guidance: '目标达成后，`result` 写用户关心的结论。关键文件放在 `artifacts`，使用子工作区相对路径。正文省略执行过程、文件路径和卡片已展示的明细。',
   },
   {
     name: 'task_failed',
     status: 'failed',
     parameters: TASK_FAILED_TOOL_PARAMETERS,
     description: '提交当前任务的失败原因并结束本轮。',
-    guidance: '确定任务无法完成时，调用本工具提交失败终态并说明实际阻碍。调查已获得所需结论时应提交成功。',
+    guidance: '任务目标确实未达成时，说明原因和已经尝试的办法。遇到权限、配置、依赖、网络等系统阻碍，填写对应的 `reasonCode`。调查已得到明确结论时，按成功交付该结论。',
   },
 ] as const
 const todoTool = {
   name: 'task_todo',
   description: '创建或更新用户待办和日程，返回最新 todos。',
-  guidance: '创建或更新需要用户本人推进的待办和日程。修改时使用返回的 ID。提醒时间供界面展示，到点执行使用会话原生日程。',
 }
 const managedToolNames = new Set<string>([...reports.map(tool => tool.name), todoTool.name])
 const guidanceContext = 'orchestrator:managed-worker-tools'
@@ -49,6 +48,44 @@ type WorkerAgent = NonNullable<ToolRunContext['agent']>
 const workerReportTools = new WeakSet<ToolDefinition>()
 export function isWorkerReportTool(tool: ToolDefinition | undefined): boolean {
   return tool !== undefined && workerReportTools.has(tool)
+}
+
+function renderWorkerGuidance(getTool: (name: string) => ToolDefinition | undefined, taskTodo: boolean): string {
+  const available = reports.filter(({ name }) => isWorkerReportTool(getTool(name)))
+  const hasTodo = taskTodo && isWorkerReportTool(getTool(todoTool.name))
+  if (!available.length && !hasTodo) return ''
+
+  const canCreateUi = Boolean(getTool('create_ui'))
+  let intro = '你负责这次派发的进展和结算。子智能体和后台任务的结果由你汇总。'
+  const terminal = available.filter(({ status }) => statusConcludesTurn(status)).map(({ name }) => `\`${name}\``)
+  if (terminal.length) {
+    const preparations = ['制品']
+    if (canCreateUi) preparations.push('展示卡')
+    if (hasTodo) preparations.push('待办更新')
+    intro += `任务是否结算，以你成功调用 ${terminal.join(' 或 ')} 为准。先完成需要交付的${preparations.join('、')}，最后单独提交终态。提交成功后，本轮结束。`
+  }
+  const sections = ['# 任务上报', intro]
+  if (available.length) {
+    const lines = available.map(({ name, status, guidance }) => {
+      const display = status === 'completed' && canCreateUi
+        ? '需要交付展示卡时，填入 `create_ui` 返回的 `uiRef`。' : ''
+      return `- \`${name}\`。${guidance}${display}`
+    })
+    sections.push(`## 进度和结果\n\n${lines.join('\n')}`)
+  }
+  if (hasTodo) {
+    const steps = getTool('todo_write') ? '自己的执行步骤用 `todo_write` 管理。' : '自己的执行步骤留在内部清单。'
+    const schedule = getTool('schedule_create')
+      ? '需要助理到点执行或发送消息时，使用原生日程 `schedule_create`。'
+      : '需要助理到点执行或发送消息的安排属于会话原生日程。'
+    sections.push(`## 用户待办和日程
+
+- \`task_todo\` 只登记需要用户本人推进的事，例如线下办理、本人确认或参加活动。${steps}
+- 新事项用 \`create\`。已有事项用 \`update\`，ID 从派发附带的清单或工具返回值里取。受托代办完成后标 \`done\`，事项作废时标 \`cancelled\`，用户已完成的事项跳过。
+- 把时间、联系方式、地点、链接和附件填入对应字段。普通日程填时刻，全天事项用 \`allDay: true\` 和完整日期。提醒时间优先按用户指定填写。
+- \`remindAt\` 记录用户本人的提醒时间。${schedule}同一事项按实际用途登记一次。`)
+  }
+  return sections.join('\n\n')
 }
 
 export function registerWorkerTools(
@@ -94,7 +131,6 @@ export function registerWorkerTools(
   }
 
   const guidanceByTurn = new WeakMap<AbortSignal, string>()
-  const guidedTools = taskTodo ? [...reports, todoTool] : reports
   keep(agent.ctx.systemPrompt.context({
     name: guidanceContext,
     order: 600,
@@ -103,9 +139,7 @@ export function registerWorkerTools(
     text: ({ signal, toolSet }) => {
       if (!when()) return ''
       if (!toolSet) return signal ? guidanceByTurn.get(signal) ?? '' : ''
-      const lines = guidedTools.filter(({ name }) => isWorkerReportTool(agent.ctx.tools.get(name, agent, toolSet)))
-        .map(tool => `- \`${tool.name}\`：${tool.guidance}`)
-      const text = lines.length ? `# 任务工具\n\n${lines.join('\n')}` : ''
+      const text = renderWorkerGuidance(name => agent.ctx.tools.get(name, agent, toolSet), taskTodo)
       if (signal) guidanceByTurn.set(signal, text)
       return text
     },

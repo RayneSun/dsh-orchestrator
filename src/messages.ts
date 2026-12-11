@@ -30,13 +30,13 @@ ${extensions ? extensions + '\n' : ''}- 可派发类型：${workers.map(worker =
 }
 
 /**
- * 固化在 Worker 预设 persona 里的通用约束；每次派发只注入任务本身。
+ * 固化在 Worker 预设 persona 里的通用约束。
  */
 export const WORKER_PROMPT = readFileSync(new URL('../prompts/worker.md', import.meta.url), 'utf8').trimEnd()
 
-/** 保留派发需求正文，由 Worker 的预设提供执行规则。 */
+/** 保留派发需求原文，追加宿主的上报提示。 */
 export function workerPrompt(task: TaskRecord): string {
-  return `# 任务\n${task.prompt}`
+  return `# 任务\n${task.prompt}\n\n本次任务由主控分发，你需要积极使用 \`task_*\` 工具汇报进度及最终结果。`
 }
 
 /** 日程时间窗 → 简短中文标签（投递附言/上报回执共用）：结束 X / X 起 / X → Y，日期粒度 M-D。 */
