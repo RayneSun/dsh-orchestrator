@@ -2,7 +2,7 @@
  * 统一 Worker 权限策略：
  * 宿主自带与用户自行安装的工具全部可用（文件、命令、网页、浏览器、MCP、技能、
  * 定时任务、子智能体、后台任务等）；只禁高层编排循环（workflow/ralph）、
- * orchestrator 工具和直接向用户提问。
+ * orchestrator 工具和旧宿主提问工具。
  */
 
 /** 高层编排循环：Worker 内再跑编排会产生失控的嵌套派发。 */
@@ -11,10 +11,10 @@ const delegationPatterns = ['workflow', 'ralph']
 /** 前缀匹配：Lead 现在和将来新增的全部 orchestrator_* 工具都对 Worker 禁用。 */
 const orchestratorPatterns = ['orchestrator']
 
-/** 直接向用户提问的工具：Worker 只能经 task_input_required({questions}) 由问题卡转达。 */
+/** 直接向用户提问的工具：Worker 使用 Core request_user_input 提问。 */
 const questionPatterns = ['ask_user', 'ask_user_question', 'ask-user']
 
-/** dsh-genui 卡片通道：card 走 task_completed 的 card，禁止直接渲染/验证围栏。 */
+/** 旧 GenUI 入口：使用 Core create_ui 和结果引用。 */
 const genuiPatterns = ['render_ui', 'validate_dsh_ui']
 
 export const workerForbiddenPatterns = [...delegationPatterns, ...orchestratorPatterns, ...genuiPatterns]
@@ -33,7 +33,7 @@ function matchesAny(name: string, patterns: readonly string[]): boolean {
 /** 返回禁止原因；undefined 表示放行。本地 task_* 上报工具与用户安装的其他工具均放行。 */
 export function isWorkerToolForbidden(toolName: string): string | undefined {
   if (matchesAny(toolName, workerQuestionPatterns)) {
-    return `Worker 不能直接向用户提问；请改用 task_input_required({questions:[{question:'…', options:[…]}]}) 由问题卡转达`
+    return '请使用 Core 的 request_user_input 提问'
   }
   if (matchesAny(toolName, workerForbiddenPatterns)) {
     return `执行 Worker 禁止使用编排/派生工具 ${canonicalToolName(toolName)}`

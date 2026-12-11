@@ -1,0 +1,162 @@
+import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import {
+  TASK_COMPLETED_TOOL_PARAMETERS, TASK_FAILED_TOOL_PARAMETERS,
+  TASK_RUNNING_TOOL_PARAMETERS, TASK_TODO_TOOL_PARAMETERS,
+} from '../tool-parameters.ts'
+import type { TaskReportStatus } from '../types.ts'
+import { statusConcludesTurn } from '../state-machine.ts'
+import { toJson } from '../json.ts'
+import type { WorkerExecutions, WorkerExecution } from './execution.ts'
+import { retireRuntimeGuidance } from './runtime-guidance.ts'
+
+export const sharedJsonOutput = {
+  schema: { type: 'json' as const },
+  render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }],
+}
+
+const reports = [
+  {
+    name: 'task_running',
+    status: 'running',
+    parameters: TASK_RUNNING_TOOL_PARAMETERS,
+    description: '更新当前任务的看板进展。',
+    guidance: '开工先报一次，在取得关键进展、发现重要阻碍或进入等待时补报。`header` 用 8 字以内的短标题，`progressNote` 用一句话说清实际进展。',
+  },
+  {
+    name: 'task_completed',
+    status: 'completed',
+    parameters: TASK_COMPLETED_TOOL_PARAMETERS,
+    description: '提交当前任务的成功结果并结束本轮。',
+    guidance: '目标达成后，`result` 写用户关心的结论。关键文件放在 `artifacts`，使用子工作区相对路径。正文省略执行过程、文件路径和卡片已展示的明细。',
+  },
+  {
+    name: 'task_failed',
+    status: 'failed',
+    parameters: TASK_FAILED_TOOL_PARAMETERS,
+    description: '提交当前任务的失败原因并结束本轮。',
+    guidance: '任务目标确实未达成时，说明原因和已经尝试的办法。遇到权限、配置、依赖、网络等系统阻碍，填写对应的 `reasonCode`。调查已得到明确结论时，按成功交付该结论。',
+  },
+] as const
+const todoTool = {
+  name: 'task_todo',
+  description: '创建或更新用户待办和日程，返回最新 todos。',
+}
+const managedToolNames = new Set<string>([...reports.map(tool => tool.name), todoTool.name])
+const guidanceContext = 'orchestrator:managed-worker-tools'
+type WorkerAgent = NonNullable<ToolRunContext['agent']>
+
+const workerReportTools = new WeakSet<ToolDefinition>()
+export function isWorkerReportTool(tool: ToolDefinition | undefined): boolean {
+  return tool !== undefined && workerReportTools.has(tool)
+}
+
+function renderWorkerGuidance(getTool: (name: string) => ToolDefinition | undefined, taskTodo: boolean): string {
+  const available = reports.filter(({ name }) => isWorkerReportTool(getTool(name)))
+  const hasTodo = taskTodo && isWorkerReportTool(getTool(todoTool.name))
+  if (!available.length && !hasTodo) return ''
+
+  const canCreateUi = Boolean(getTool('create_ui'))
+  let intro = '你负责这次派发的进展和结算。子智能体和后台任务的结果由你汇总。'
+  const terminal = available.filter(({ status }) => statusConcludesTurn(status)).map(({ name }) => `\`${name}\``)
+  if (terminal.length) {
+    const preparations = ['制品']
+    if (canCreateUi) preparations.push('展示卡')
+    if (hasTodo) preparations.push('待办更新')
+    intro += `任务是否结算，以你成功调用 ${terminal.join(' 或 ')} 为准。先完成需要交付的${preparations.join('、')}，最后单独提交终态。提交成功后，本轮结束。`
+  }
+  const sections = ['# 任务上报', intro]
+  if (available.length) {
+    const lines = available.map(({ name, status, guidance }) => {
+      const display = status === 'completed' && canCreateUi
+        ? '需要交付展示卡时，填入 `create_ui` 返回的 `uiRef`。' : ''
+      return `- \`${name}\`。${guidance}${display}`
+    })
+    sections.push(`## 进度和结果\n\n${lines.join('\n')}`)
+  }
+  if (hasTodo) {
+    const steps = getTool('todo_write') ? '自己的执行步骤用 `todo_write` 管理。' : '自己的执行步骤留在内部清单。'
+    const schedule = getTool('schedule_create')
+      ? '需要助理到点执行或发送消息时，使用原生日程 `schedule_create`。'
+      : '需要助理到点执行或发送消息的安排属于会话原生日程。'
+    sections.push(`## 用户待办和日程
+
+- \`task_todo\` 只登记需要用户本人推进的事，例如线下办理、本人确认或参加活动。${steps}
+- 新事项用 \`create\`。已有事项用 \`update\`，ID 从派发附带的清单或工具返回值里取。受托代办完成后标 \`done\`，事项作废时标 \`cancelled\`，用户已完成的事项跳过。
+- 把时间、联系方式、地点、链接和附件填入对应字段。普通日程填时刻，全天事项用 \`allDay: true\` 和完整日期。提醒时间优先按用户指定填写。
+- \`remindAt\` 记录用户本人的提醒时间。${schedule}同一事项按实际用途登记一次。`)
+  }
+  return sections.join('\n\n')
+}
+
+export function registerWorkerTools(
+  agent: WorkerAgent,
+  executions: WorkerExecutions,
+  report: (status: TaskReportStatus, args: unknown, execution: WorkerExecution, exec: ToolRunContext) => Promise<{ status: string }>,
+  todo: (args: unknown, execution: WorkerExecution, exec: ToolRunContext) => Promise<unknown>,
+  keep: (dispose: () => unknown) => void,
+  taskTodo: boolean,
+): void {
+  const when = () => Boolean(executions.active()?.origin.taskId)
+  const requireExecution = (exec: ToolRunContext) => {
+    if (exec.agent !== agent) throw new Error('Worker 工具调用的会话不匹配')
+    return executions.fromTool(exec)
+  }
+
+  for (const tool of reports) {
+    const definition = defineTool({
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+      output: sharedJsonOutput,
+      execute: async (args: unknown, exec: ToolRunContext) => {
+        const execution = requireExecution(exec)
+        const result = await report(tool.status, args, execution, exec)
+        if (statusConcludesTurn(result.status)) exec.concludeTurn()
+        return toJson(result)
+      },
+    })
+    workerReportTools.add(definition)
+    keep(agent.ctx.tools.register(definition, { when }))
+  }
+  if (taskTodo) {
+    const definition = defineTool({
+      name: todoTool.name,
+      description: todoTool.description,
+      parameters: TASK_TODO_TOOL_PARAMETERS,
+      output: sharedJsonOutput,
+      execute: async (args: unknown, exec: ToolRunContext) => toJson(await todo(args, requireExecution(exec), exec)),
+    })
+    workerReportTools.add(definition)
+    keep(agent.ctx.tools.register(definition, { when }))
+  }
+
+  const guidanceByTurn = new WeakMap<AbortSignal, string>()
+  keep(agent.ctx.systemPrompt.context({
+    name: guidanceContext,
+    order: 600,
+    required: true,
+    interpolate: false,
+    text: ({ signal, toolSet }) => {
+      if (!when()) return ''
+      if (!toolSet) return signal ? guidanceByTurn.get(signal) ?? '' : ''
+      const text = renderWorkerGuidance(name => agent.ctx.tools.get(name, agent, toolSet), taskTodo)
+      if (signal) guidanceByTurn.set(signal, text)
+      return text
+    },
+  }))
+
+  let previousGuidance: string | undefined
+  keep(agent.ctx.on('agent/pre-step', async ({ agent: owner, turn, step, signal }, next) => {
+    const decision = await next()
+    if (owner !== agent || decision.kind !== 'enter') return decision
+    const current = when() ? guidanceByTurn.get(signal) ?? '' : ''
+    const changed = previousGuidance !== current
+    // RC1's required runtime context survives complete personas and is retained in history.
+    // Retire only this plugin's obsolete section before admitting the next request.
+    if (changed) retireRuntimeGuidance(agent.session, turn, step, guidanceContext, current)
+    previousGuidance = current
+    const hadManagedTools = agent.session.requestHeader()?.tools?.some(tool => managedToolNames.has(tool.name)) ?? false
+    if (!changed && hadManagedTools === when()) return decision
+    return { ...decision, startsRequestSeries: true }
+  }))
+}

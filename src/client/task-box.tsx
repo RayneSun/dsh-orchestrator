@@ -1,6 +1,8 @@
 import React, { useState } from 'react'
 import type { ConversationRecord, ProgressStep, TaskRecord, TaskSnapshot } from '../types.ts'
 import { modelDisplayName } from '../model-info.ts'
+import type { BoardInteractionClient } from './interaction.ts'
+import { legacyQuestionCards } from './legacy-questions.ts'
 
 /** Material do_not_disturb_on：静默标识（与 DSH 应用内图标同源，内联避免依赖应用内部 alias）。 */
 function SilentIcon(): React.ReactElement {
@@ -83,12 +85,12 @@ function firstLine(text: string | undefined): string {
 }
 
 /** 折叠态时间行 / 兜底标题文本。 */
-function taskHeadline(task: TaskRecord): string {
+function taskHeadline(task: TaskSnapshot): string {
   switch (task.status) {
     case 'running':
       return task.progressNote ?? ''
     case 'input_required':
-      return firstLine(task.questions?.[0]?.question) || '等待用户操作'
+      return firstLine(task.pendingRequests?.[0]?.title ?? task.questions?.[0]?.question) || '等待用户操作'
     case 'completed':
       return firstLine(task.result) || '已完成'
     case 'failed':
@@ -114,24 +116,13 @@ function StepList({ steps }: { steps: ProgressStep[] }): React.ReactElement | nu
   </ul>
 }
 
-/** dsh-ui card JSON 折叠预览：默认收起，点击展开看原始 JSON。 */
-function CardPreview({ card }: { card: Record<string, unknown> }): React.ReactElement {
-  const [open, setOpen] = useState(false)
-  return <div className="dsho-detailSec">
-    <button type="button" className="dsho-expander" onClick={() => setOpen(v => !v)}>
-      {open ? '收起卡片 JSON' : '查看卡片 JSON'}
-    </button>
-    {open && <pre className="dsho-cardJson">{JSON.stringify(card, null, 2)}</pre>}
-  </div>
-}
-
 /** 任务行头：状态 badge + 静默/定时/卡片标识 + 主题。 */
 function TaskHead({ task }: { task: TaskSnapshot }): React.ReactElement {
   return <div className="dsho-taskHead">
     <span className={`dsho-badge dsho-badge-${task.status}`}>{taskStatusLabels[task.status] ?? task.status}</span>
     {task.silent && <TagChip kind="silent" title="静默：终态不通知主会话" />}
-    {task.hasActiveSchedule && <TagChip kind="scheduled" title="关联了活动定时任务：到点自动触发并覆盖本任务结果" />}
-    {task.card && <TagChip kind="card" title="含 dsh-ui 展示卡片" />}
+    {task.hasActiveSchedule && <TagChip kind="scheduled" title="关联的定时任务仍有效，到点在子会话触发" />}
+    {(task.uiRef || task.card) && <TagChip kind="card" title="含展示卡片" />}
     <span className="dsho-taskSubject" title={task.subject}>{task.subject}</span>
   </div>
 }
@@ -140,31 +131,30 @@ interface TaskLineProps {
   task: TaskSnapshot
   conv: ConversationRecord
   nowMs: number
-  attention: boolean
   onOpenArtifact: (conv: ConversationRecord, artifact: string) => void
+  interaction: BoardInteractionClient
 }
 
-function TaskLine({ task, conv, nowMs, attention, onOpenArtifact }: TaskLineProps): React.ReactElement {
+function TaskLine({ task, conv, nowMs, onOpenArtifact, interaction }: TaskLineProps): React.ReactElement {
   const [expanded, setExpanded] = useState(false)
   const result = task.result
   const artifacts = task.artifacts ?? []
   const live = task.status === 'running' && !task.endedAt
   const duration = durationText(task, nowMs)
+  const { DisplayView, LegacyCardView } = interaction
+  const questionHistory = legacyQuestionCards(task.questions, task.answers)
+    .map((spec, index) => <LegacyCardView key={`question-history-${index}`} spec={spec} />)
 
-  // 展开区内容按状态聚合：完整结果/失败原因、用户已回答、验收、制品、投递状态。
+  // 展开区内容按状态聚合：结果、失败原因、已回答问题、制品和投递状态。
   const detailSections: React.ReactElement[] = []
   if (result) detailSections.push(<div key="res" className="dsho-detailSec"><b>结果</b>：{result}</div>)
-  if (task.answers?.length) detailSections.push(<div key="ans" className="dsho-detailSec"><b>已回答</b>：{task.answers.map(answer => {
-    const parts = [answer.selected.length > 0 ? answer.selected.join('、') : '', answer.custom ?? ''].filter(Boolean)
-    return `[${answer.id}] ${parts.join('；') || '（未作答）'}`
-  }).join('；')}</div>)
+  detailSections.push(...questionHistory)
   if (task.status === 'failed' && task.error) {
     detailSections.push(<div key="err" className="dsho-detailSec">
       <b>失败原因</b>：{task.error}
       {task.reasonCode && <>（<b>{blockReasonLabels[task.reasonCode] ?? task.reasonCode}</b> 阻碍，处理后可继续）</>}
     </div>)
   }
-  if (task.acceptanceCriteria) detailSections.push(<div key="ac" className="dsho-detailSec"><b>验收标准</b>：{task.acceptanceCriteria}</div>)
   if (artifacts.length > 0) detailSections.push(<div key="arts" className="dsho-detailSec">
     <b>制品</b>（点击打开）：
     <div className="dsho-arts">{artifacts.map(artifact => <button
@@ -175,7 +165,8 @@ function TaskLine({ task, conv, nowMs, attention, onOpenArtifact }: TaskLineProp
       onClick={() => onOpenArtifact(conv, artifact)}
     ><FileIcon />{artifact}</button>)}</div>
   </div>)
-  if (task.card) detailSections.push(<CardPreview key="card" card={task.card} />)
+  if (task.uiRef) detailSections.push(<DisplayView key="card" sessionId={conv.childSessionId} uiRef={task.uiRef} />)
+  else if (task.card) detailSections.push(<LegacyCardView key="card" spec={task.card} />)
   if (task.delivery?.state === 'pending') detailSections.push(<div key="dp" className="dsho-detailSec dsho-subtle">
     {task.delivery.attempts === 0 ? '正在把结果同步回主会话…' : `同步未成功（已重试 ${task.delivery.attempts} 次，将自动继续）${task.delivery.lastError ? ` · ${task.delivery.lastError}` : ''}`}
   </div>)
@@ -186,11 +177,17 @@ function TaskLine({ task, conv, nowMs, attention, onOpenArtifact }: TaskLineProp
     return <li className="dsho-task dsho-taskMuted">
       <TaskHead task={task} />
       {task.cancelledReason && <p className="dsho-subtle">{task.cancelledReason}</p>}
+      {questionHistory.length > 0 && <div className="dsho-note">
+        <button type="button" className="dsho-expander" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+          {expanded ? '收起' : '查看历史问答'}
+        </button>
+      </div>}
+      {expanded && <div className="dsho-detail">{questionHistory}</div>}
       <TaskFoot task={task} duration={duration} />
     </li>
   }
 
-  return <li className={`dsho-task${attention ? ' dsho-task-attention' : ''}`}>
+  return <li className="dsho-task">
     <TaskHead task={task} />
     <StepList steps={task.progressSteps ?? []} />
     {(task.header || task.progressNote || detailSections.length > 0) && <div className={`dsho-note${live ? ' dsho-note-live' : ''}`}>
@@ -204,12 +201,8 @@ function TaskLine({ task, conv, nowMs, attention, onOpenArtifact }: TaskLineProp
 }
 
 /** 任务框：圈住多轮任务，默认折叠只显示最新一轮（新→旧）。 */
-export function TaskBox({ conv, tasks, nowMs, onOpenArtifact, attentionTaskId }: {
-  conv: ConversationRecord
+export function TaskBox({ conv, tasks, nowMs, onOpenArtifact, interaction }: Omit<TaskLineProps, 'task'> & {
   tasks: TaskSnapshot[]
-  nowMs: number
-  onOpenArtifact: (conv: ConversationRecord, artifact: string) => void
-  attentionTaskId?: string
 }): React.ReactElement {
   const [expanded, setExpanded] = useState(false)
   const rounds = [...tasks].reverse()
@@ -220,7 +213,7 @@ export function TaskBox({ conv, tasks, nowMs, onOpenArtifact, attentionTaskId }:
       <span className="dsho-taskBoxCnt">{rounds.length} 轮 · {expanded ? '全部展开' : '显示最新'}</span>
     </div>
     <ul className="dsho-tasks">
-      {rounds.map(task => <TaskLine key={task.id} task={task} conv={conv} nowMs={nowMs} attention={task.id === attentionTaskId} onOpenArtifact={onOpenArtifact} />)}
+      {rounds.map(task => <TaskLine key={task.id} task={task} conv={conv} nowMs={nowMs} onOpenArtifact={onOpenArtifact} interaction={interaction} />)}
     </ul>
   </div>
 }

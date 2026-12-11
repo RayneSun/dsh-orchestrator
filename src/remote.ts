@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import type { Snapshot } from './types.ts'
 import { snapshotResultSchema } from './types.ts'
+import { capabilityModuleSchema, capabilityToolName, moduleRoles } from './workers/modules.ts'
 export { snapshotResultSchema } from './types.ts'
 
 export const snapshotRequestSchema = z.object({
@@ -16,32 +17,31 @@ export const setScheduleStatusResultSchema = z.object({
   ok: z.literal(true),
 }).strict()
 
-export const answerQuestionsRequestSchema = z.object({
-  childSessionId: z.string().min(1),
-  /** 定时 Task 与另一个 activeTask 并存时显式指定问题归属；旧客户端可省略。 */
-  taskId: z.string().min(1).optional(),
-  answers: z.array(z.object({
-    id: z.string().min(1),
-    selected: z.array(z.string()).default([]),
-    custom: z.string().optional(),
-  }).strict()).min(1),
+export const checkWorkerToolsRequestSchema = z.object({
+  tools: z.array(z.string().regex(capabilityToolName)),
+  target: z.enum(moduleRoles).default('worker'),
 }).strict()
 
-export const answerQuestionsResultSchema = z.object({
-  ok: z.boolean(),
-  taskId: z.string().optional(),
-  error: z.string().optional(),
-}).strict()
+const checkWorkerToolsResultSchema = z.object({ missing: z.array(z.string()) }).strict()
+export const capabilityCatalogRequestSchema = z.strictObject({})
+const capabilityCatalogSchema = z.strictObject({
+  tools: z.array(z.string()),
+  skills: z.array(z.string()),
+  modules: z.array(capabilityModuleSchema),
+})
 
 export type SnapshotRequest = z.input<typeof snapshotRequestSchema>
 export type SetScheduleStatusRequest = z.input<typeof setScheduleStatusRequestSchema>
-export type AnswerQuestionsRequest = z.input<typeof answerQuestionsRequestSchema>
-export type AnswerQuestionsResult = z.infer<typeof answerQuestionsResultSchema>
+export type CheckWorkerToolsRequest = z.input<typeof checkWorkerToolsRequestSchema>
+export type CheckWorkerToolsResult = z.infer<typeof checkWorkerToolsResultSchema>
+export type CapabilityCatalogRequest = z.input<typeof capabilityCatalogRequestSchema>
+export type CapabilityCatalog = z.output<typeof capabilityCatalogSchema>
 
 export interface OrchestratorClient {
   snapshot(request: SnapshotRequest): Promise<Snapshot>
   setScheduleStatus(request: SetScheduleStatusRequest): Promise<z.infer<typeof setScheduleStatusResultSchema>>
-  answerTaskQuestions(request: AnswerQuestionsRequest): Promise<AnswerQuestionsResult>
+  checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult>
+  capabilityCatalog(request: CapabilityCatalogRequest): Promise<CapabilityCatalog>
 }
 
 const PACKAGE = '@cmjt/dsh-orchestrator'
@@ -79,7 +79,8 @@ export const TYPERT_REMOTE = {
   descriptors: [
     buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/snapshot', 'snapshot', 'SnapshotRequest', snapshotRequestSchema, snapshotResultSchema),
     buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/setScheduleStatus', 'setScheduleStatus', 'SetScheduleStatusRequest', setScheduleStatusRequestSchema, setScheduleStatusResultSchema),
-    buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/answerTaskQuestions', 'answerTaskQuestions', 'AnswerQuestionsRequest', answerQuestionsRequestSchema, answerQuestionsResultSchema),
+    buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/checkWorkerTools', 'checkWorkerTools', 'CheckWorkerToolsRequest', checkWorkerToolsRequestSchema, checkWorkerToolsResultSchema),
+    buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/capabilityCatalog', 'capabilityCatalog', 'CapabilityCatalogRequest', capabilityCatalogRequestSchema, capabilityCatalogSchema),
   ],
 }
 

@@ -1,56 +1,79 @@
-import React, { useEffect } from 'react'
+import React, { useEffect, useState } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import remoteContribution from '../remote.ts'
 import { Board } from './Board.tsx'
+import type { BoardInteractionClient } from './interaction.ts'
 import { registerSettingsCard } from './settings-card.tsx'
 import { adoptStyles } from './styles.ts'
-import { BOARD_KIND, BOARD_REVEAL_EVENT, watchInputRequired } from './task-attention.ts'
+import { LEAD_PRESET } from '../workers/catalog.ts'
+import { BOARD_KIND, revealTaskBoard, watchTaskBoard } from './task-attention.ts'
 
 const PLUGIN_ID = '@cmjt/dsh-orchestrator'
 const TAB_ID = `${PLUGIN_ID}/board`
-export const inject = ['remote', 'slots', 'uiWorkspace', 'sidebarRightTabs', 'sidebarRight', 'configForms']
+export const inject = ['remote', 'slots', 'uiWorkspace', 'sidebarRightTabs', 'sidebarRight', 'configForms', 'dshInteractionClient']
 
-function HeaderButton(props: any): React.ReactElement {
+function useSessionPreset({ sessionId, useSessions }: {
+  sessionId: string
+  useSessions(select: (state: { byId: Record<string, { projectionValues?: { agentPreset?: unknown } }> }) => string | undefined): string | undefined
+}): string | undefined {
+  return useSessions(state => {
+    const preset = state.byId[sessionId]?.projectionValues?.agentPreset
+    return typeof preset === 'string' ? preset : undefined
+  })
+}
+
+function HeaderButton(props: any): React.ReactElement | null {
   const sessionId = String(props.sessionId ?? '')
+  const isLead = useSessionPreset(props) === LEAD_PRESET
+  const [activatedSession, setActivatedSession] = useState<string>()
   useEffect(() => {
-    if (!sessionId.startsWith('session-')) return
-    return watchInputRequired({
+    if (!isLead || !sessionId) return
+    return watchTaskBoard({
       sessionId,
       orchestrator: props.orchestrator,
       remoteEvents: props.remoteEvents,
       sidebarRight: props.sidebarRight,
+      onActivation: activated => setActivatedSession(activated ? sessionId : undefined),
+      onDispatch: () => revealTaskBoard(props.sidebarRight, sessionId),
     })
-  }, [sessionId, props.orchestrator, props.remoteEvents, props.sidebarRight])
+  }, [isLead, sessionId, props.orchestrator, props.remoteEvents, props.sidebarRight])
 
-  // Worker 是无 session- 前缀的一级会话；这里不提供看板入口，避免用 child sessionId 拉到空看板。
-  if (!sessionId.startsWith('session-')) return <></>
+  if (!isLead || activatedSession !== sessionId) return null
   return <button
     className="dsho-headerButton"
     type="button"
-    onClick={() => {
-      props.sidebarRight.openTab(BOARD_KIND, { params: { sessionId } })
-      window.dispatchEvent(new CustomEvent(BOARD_REVEAL_EVENT, { detail: sessionId }))
-    }}
+    onClick={() => revealTaskBoard(props.sidebarRight, sessionId)}
   >任务看板</button>
 }
 
-function BoardBody(props: any): React.ReactElement {
+function BoardBody(props: any): React.ReactElement | null {
+  if (useSessionPreset(props) !== LEAD_PRESET) return null
   return <Board
     sessionId={props.sessionId}
     useTabInfo={props.useTabInfo}
     orchestrator={props.orchestrator}
     remoteEvents={props.remoteEvents}
     uiWorkspace={props.uiWorkspace}
+    interaction={props.interaction}
   />
 }
 
-function BoardTitle(): React.ReactElement {
-  return <>任务看板</>
+function BoardTitle(props: any): React.ReactElement | null {
+  const preset = useSessionPreset(props)
+  const close = props.useTabInfo().tab.actions.close
+  useEffect(() => {
+    if (preset && preset !== LEAD_PRESET) close()
+  }, [preset, close])
+  return preset === LEAD_PRESET ? <>任务看板</> : null
 }
 
 function registerUi(ctx: any): void {
   // $mount 创建的是独立服务键 remote.orchestrator；必须在这个 inject fiber 内取出。
   const orchestrator = ctx.remote.orchestrator
+  const interaction = ctx.get('dshInteractionClient') as BoardInteractionClient
+  if (!interaction?.RequestView || !interaction.CardDialog || !interaction.DisplayView || !interaction.LegacyCardView) {
+    throw new Error('任务看板需要 Interaction Core 0.1.8 的交互组件')
+  }
   ctx.effect(() => ctx.sidebarRightTabs.register({
     id: TAB_ID,
     kind: BOARD_KIND,
@@ -81,6 +104,7 @@ function registerUi(ctx: any): void {
         orchestrator,
         remoteEvents: ctx.remote,
         uiWorkspace: ctx.uiWorkspace,
+        interaction,
       }),
     }, BoardBody))
     const disposeTitle = ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
@@ -106,9 +130,9 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
   }
 
   let settings: { dispose(): Promise<void> } | undefined
-  // 设置卡片挂载失败不拖垮看板；remote.session 必须在显式 inject 子作用域读取。
+  // 设置卡片在自己的注入作用域读取模型与编排接口。
   try {
-    settings = client.inject(['remote.session'], registerSettingsCard)
+    settings = client.inject(['remote.session', 'remote.orchestrator'], registerSettingsCard)
     await settings
   } catch (error) {
     console.error('orchestrator settings card mount failed', error)
@@ -117,7 +141,7 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
   }
 
   const ui = client.inject(
-    ['remote.orchestrator', 'remote', 'remote.session', 'slots', 'uiWorkspace', 'sidebarRightTabs', 'sidebarRight'],
+    ['remote.orchestrator', 'remote', 'remote.session', 'slots', 'uiWorkspace', 'sidebarRightTabs', 'sidebarRight', 'dshInteractionClient'],
     registerUi,
   )
   try {

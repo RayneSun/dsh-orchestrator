@@ -1,7 +1,7 @@
 node_modules/
 lib/
-!vendor/dsh-computer-use-darwin/lib/
 dist/
+/.local/
 *.tsbuildinfo
 .DS_Store
 *.tgz

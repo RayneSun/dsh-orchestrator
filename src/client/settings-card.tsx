@@ -1,29 +1,29 @@
 import React from 'react'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import * as clientStore from '@deepseek-ai/dsh-client-store'
+import { CapabilityModuleSettings, missingToolMessage } from './capability-module-settings.tsx'
+import { applyModuleEdit, toolsToCheck, type ModuleConfig, type ModuleEdit } from './capability-module-config.ts'
+import { capabilityModulesKey, moduleRoles, type ModuleDocument, type ModuleRole } from '../workers/modules.ts'
+import type { CapabilityCatalog } from '../remote.ts'
 
 /**
- * Worker 默认模型与终态投递开关（插件管理 → @cmjt/dsh-orchestrator → 行"配置"）。
- * 结构沿用 dsh-ciri 的设置卡片模式：SettingsFormModel 暂存编辑，Switch 直写布尔。
+ * 插件页的主控模式设置，使用 SettingsFormModel 暂存并保存编辑。
  * runtime external：primitives/store 由前端 ModuleLoader 提供（dsh.client.external）。
  */
 
 /** Host 设置命名空间（cordis.patch.yml 的 loader 行 id）。 */
 const HOST_NAMESPACE = 'may-dsh-orchestrator'
-/** plugins.row.config 槽 key：<包名>#<行 id>。 */
-const SLOT_KEY = '@cmjt/dsh-orchestrator#may-dsh-orchestrator'
+const SETTINGS_ID = '@cmjt/dsh-orchestrator/settings'
 
-const SUMMARY = '设置新 Worker 的默认模型，以及子会话终态消息的投递开关。'
+const SUMMARY = '配置 Lead 与 Worker 的能力模块、Worker 默认模型和终态消息投递。'
 const MODEL_HINT = '默认模型只用于新建 Worker；留空则继承主会话。已有 Worker 保持原模型，失效时才按此顺序重选。'
-const DELIVERY_HINT = '勾选子会话各终态（completed/failed/interrupted）是否投递消息给主会话。'
-  + '无论是否投递，任务状态、进度与日程都会实时更新到任务看板；静默（silent）会话始终不投递。'
-  + '改动即时生效；关闭期间产生的终态不补投。'
+const DELIVERY_HINT = '选择哪些结果需要通知主会话。静默任务仅在看板显示。'
 
 const STATUS_FIELDS = [
-  { field: 'deliverOnCompleted', label: '已完成（completed）' },
-  { field: 'deliverOnFailed', label: '失败（failed，含系统阻碍）' },
-  { field: 'deliverOnInterrupted', label: '已中断（interrupted）', hint: '仅手动停止会投递；改单与重启中断本就不投递。' },
-] as ReadonlyArray<{ field: string; label: string; hint?: string }>
+  { field: 'deliverOnCompleted', label: '完成通知' },
+  { field: 'deliverOnFailed', label: '失败通知' },
+  { field: 'deliverOnInterrupted', label: '手动停止通知' },
+] as const
 const MODEL_FIELDS = ['workerProvider', 'workerModel', 'workerReasoningEffort'] as const
 
 const FORM_LABELS = {
@@ -61,16 +61,25 @@ function textField(field: string): unknown {
 class SettingsCardController {
   private readonly section: any
   private readonly store: any
-  private readonly unsubscribe: Array<() => void>
+  private readonly unsubscribe: () => void
+  private savingModules = false
 
-  constructor(scope: any, private readonly loadModelCatalog: () => Promise<any>) {
+  constructor(
+    private readonly scope: {
+      getSnapshot(): { value?: ModuleConfig; revision?: number }
+      mutate(ops: { op: 'set'; path: string[]; value: ModuleDocument[] }[], expectedRevision?: number): Promise<boolean>
+    },
+    private readonly loadModelCatalog: () => Promise<any>,
+    private readonly checkTools: (target: ModuleRole, tools: readonly string[]) => Promise<string[]>,
+    private readonly loadCatalog: () => Promise<CapabilityCatalog>,
+    private readonly subscribeCatalog: (refresh: () => void) => (() => void) | undefined,
+  ) {
     this.section = new primitives.SettingsFormModel(scope, [
       ...STATUS_FIELDS.map(({ field }) => boolField(field)),
       ...MODEL_FIELDS.map(field => textField(field)),
     ])
     this.store = clientStore.createSnapshotStore(this.projection())
-    const publish = () => this.publish()
-    this.unsubscribe = [this.section.bind(() => this.section.shell()).subscribe(publish)]
+    this.unsubscribe = this.section.bind(() => this.projection()).subscribe(() => this.publish())
   }
 
   private projection(): Record<string, unknown> {
@@ -82,8 +91,12 @@ class SettingsCardController {
       writable: shell.writable,
       dirty: shell.dirty,
       invalid: shell.invalid,
-      saving: shell.saving,
+      saving: shell.saving || this.savingModules,
       failed: shell.failed,
+      modules: {
+        config: this.scope.getSnapshot().value,
+        disabled: !shell.available || !shell.writable || shell.saving || this.savingModules,
+      },
       ...fields,
     }
   }
@@ -92,33 +105,47 @@ class SettingsCardController {
     this.store.set(this.projection())
   }
 
-  private async save(): Promise<void> {
-    const state = this.projection()
-    if (!state.available || state.invalid || state.saving) return
-    if (this.section.shell().dirty) await this.section.save()
+  private async updateModule(edit: ModuleEdit): Promise<string | undefined> {
+    const state = this.section.shell()
+    if (!state.available || !state.writable || state.saving || this.savingModules) return '设置当前无法保存，请稍后再试。'
+    this.savingModules = true
+    this.publish()
+    try {
+      const { value, revision } = this.scope.getSnapshot()
+      const documents = applyModuleEdit(value, edit)
+      const problems = await Promise.all(moduleRoles.map(async role => {
+        const tools = toolsToCheck(edit, role)
+        const missing = tools.length ? await this.checkTools(role, tools) : []
+        return missing.length ? missingToolMessage(role, missing) : ''
+      }))
+      if (problems.some(Boolean)) return problems.filter(Boolean).join('。')
+      const accepted = await this.scope.mutate([{ op: 'set', path: [capabilityModulesKey], value: documents }], revision)
+      if (!accepted) return '本次修改未保存，已保留你的编辑，请重试。'
+    } catch (error) {
+      return error instanceof Error ? error.message : '暂时无法修改模块，请重试。'
+    } finally {
+      this.savingModules = false
+      this.publish()
+    }
   }
 
   dispose(): void {
-    for (const off of this.unsubscribe) off()
+    this.unsubscribe()
     this.section.dispose()
   }
 
   inject(): Record<string, unknown> {
     return {
       hooks: { settingsCard: this.store },
-      edit: (field: string, text: string) => {
-        this.section.actions().edit(field, text)
-      },
-      save: () => {
-        void this.save()
-      },
-      discard: () => {
-        this.section.actions().discard()
-      },
+      edit: (field: string, text: string) => this.section.actions().edit(field, text),
+      save: () => { if (!this.savingModules) return this.section.save() },
+      updateModule: (edit: ModuleEdit) => this.updateModule(edit),
+      discard: () => this.section.actions().discard(),
       loadModelCatalog: this.loadModelCatalog,
+      loadCatalog: this.loadCatalog,
+      subscribeCatalog: this.subscribeCatalog,
     }
   }
-
 }
 
 function ModelSelectionFields(props: any): React.ReactElement {
@@ -143,13 +170,13 @@ function ModelSelectionFields(props: any): React.ReactElement {
   const selectedModel = selectedGroup?.models?.find((item: any) => item.id === model)
   const known = !selectedValue || !catalog || selectedModel
   const efforts = selectedModel?.reasoning?.efforts ?? []
-  const selectStyle = { width: '100%', boxSizing: 'border-box' as const, margin: '4px 0 10px', padding: '7px 9px' }
-
-  return <fieldset disabled={props.disabled} style={{ border: 0, padding: 0, margin: '0 0 16px' }}>
-    <legend style={{ fontWeight: 600, padding: 0 }}>Worker 默认模型</legend>
-    <p style={{ opacity: 0.7, fontSize: '12px', margin: '4px 0 10px' }}>{MODEL_HINT}</p>
-    <label htmlFor="dsho-worker-model">模型 ID</label>
-    <select id="dsho-worker-model" style={selectStyle} value={selectedValue} onChange={event => {
+  return <fieldset className="dsho-settings-section" disabled={props.disabled}>
+    <div className="dsho-settings-heading">
+      <div><h3>默认模型</h3><p>{MODEL_HINT}</p></div>
+    </div>
+    <div className="dsho-settings-grid">
+    <label>模型
+    <select value={selectedValue} onChange={event => {
       const value = event.target.value
       if (!value) {
         props.edit('workerProvider', '')
@@ -170,17 +197,19 @@ function ModelSelectionFields(props: any): React.ReactElement {
         })}
       </optgroup>)}
     </select>
-    {error && <div style={{ color: 'var(--dsw-alias-state-error-label)', fontSize: '12px', margin: '-4px 0 10px' }}>
-      模型列表加载失败：{error} <button type="button" onClick={() => setRevision(value => value + 1)}>重试</button>
-    </div>}
-    {selectedValue && <><label htmlFor="dsho-worker-effort">推理强度</label>
-      <select id="dsho-worker-effort" style={selectStyle} value={effort} disabled={props.disabled || efforts.length === 0} onChange={event => {
+    </label>
+    {selectedValue && <label>推理强度
+      <select value={effort} disabled={efforts.length === 0} onChange={event => {
         props.edit('workerReasoningEffort', event.target.value)
       }}>
         <option value="">模型默认{selectedModel?.reasoning?.defaultEffort ? `（${selectedModel.reasoning.defaultEffort}）` : ''}</option>
         {effort && !efforts.some((item: any) => item.id === effort) && <option value={effort}>当前配置：{effort}</option>}
         {efforts.map((item: any) => <option key={item.id} value={item.id}>{item.name}（{item.id}）</option>)}
-      </select></>}
+      </select></label>}
+    </div>
+    {error && <p className="dsho-settings-error">
+      模型列表加载失败：{error} <button className="dsho-settings-button" type="button" onClick={() => setRevision(value => value + 1)}>重试</button>
+    </p>}
   </fieldset>
 }
 
@@ -189,28 +218,30 @@ function SettingsCard(props: any): React.ReactElement {
   if (props.view === 'summary') return <>{SUMMARY}</>
   const disabled = !state.writable || state.saving
   return (
-    <primitives.SettingsForm labels={FORM_LABELS} state={state} onSave={props.save} onDiscard={props.discard}>
-      <ModelSelectionFields {...props} state={state} disabled={disabled} />
-      <p style={{ opacity: 0.7, fontSize: '12px', margin: '0 0 4px' }}>{DELIVERY_HINT}</p>
-      {STATUS_FIELDS.map(({ field, label, hint }) => (
-        <div key={field} style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '8px 0' }}>
-          <primitives.Switch
-            checked={(state[field]?.text ?? 'false') !== 'false'}
-            disabled={disabled}
-            label={label}
-            title={hint ?? label}
-            onChange={(checked: boolean) => {
-              props.edit(field, String(checked))
-            }}
-          />
-          <span>{label}</span>
+    <div className="dsho-settings">
+      <CapabilityModuleSettings {...state.modules} loadCatalog={props.loadCatalog} subscribeCatalog={props.subscribeCatalog} onApply={props.updateModule} />
+      <primitives.SettingsForm labels={FORM_LABELS} state={state} onSave={props.save} onDiscard={props.discard}>
+        <div className="dsho-settings-general">
+          <ModelSelectionFields {...props} state={state} disabled={disabled} />
+          <fieldset className="dsho-settings-section" disabled={disabled}>
+            <div className="dsho-settings-heading"><div><h3>结果通知</h3><p>{DELIVERY_HINT}</p></div></div>
+            <div className="dsho-settings-notifications">
+              {STATUS_FIELDS.map(({ field, label }) => (
+                <div key={field}>
+                  <span>{label}</span>
+                  <primitives.Switch checked={state[field]?.text !== 'false'} disabled={disabled} label={label}
+                    onChange={(checked: boolean) => props.edit(field, String(checked))} />
+                </div>
+              ))}
+            </div>
+          </fieldset>
         </div>
-      ))}
-    </primitives.SettingsForm>
+      </primitives.SettingsForm>
+    </div>
   )
 }
 
-/** 在 Host 提供本命名空间期间挂载行配置卡片（随 configForms 服务 fiber 卸载）。 */
+/** Host 提供该命名空间时，在插件页展示独立的设置入口。 */
 export function registerSettingsCard(ctx: any): void {
   const controller = new SettingsCardController(
     ctx.configForms.get(HOST_NAMESPACE),
@@ -219,16 +250,29 @@ export function registerSettingsCard(ctx: any): void {
       if (!result?.ok) throw new Error(result?.error?.message ?? '模型目录请求失败')
       return result.value
     },
+    async (target, tools) => {
+      const result = await ctx.remote.orchestrator.checkWorkerTools({ target, tools })
+      if (!result?.ok) throw new Error(result?.error?.message ?? '工具检查失败')
+      return result.value.missing
+    },
+    async () => {
+      const result = await ctx.remote.orchestrator.capabilityCatalog({})
+      if (!result?.ok) throw new Error(result?.error?.message ?? '能力目录请求失败')
+      return result.value
+    },
+    refresh => ctx.remote.$on?.('commands/change', refresh),
   )
   ctx.effect(() => () => {
     controller.dispose()
   }, 'orchestrator: settings form')
   ctx.effect(
     () => ctx.configForms.whileServed([HOST_NAMESPACE], () => ctx.slots.inject(
-      'plugins.row.config',
+      'plugins.item',
       () => ctx.slots.register({
-        name: 'plugins.row.config',
-        key: SLOT_KEY,
+        name: 'plugins.item',
+        id: SETTINGS_ID,
+        order: 26,
+        label: () => '主控模式',
         inject: () => controller.inject(),
       }, SettingsCard),
     )),

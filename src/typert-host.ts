@@ -22,8 +22,13 @@ export const TYPERT = {
         tags: [],
       }, {
         kind: 'method' as const,
-        name: 'answerTaskQuestions',
-        signature: 'answerTaskQuestions(request: AnswerQuestionsRequest): Promise<AnswerQuestionsResult>',
+        name: 'checkWorkerTools',
+        signature: 'checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult>',
+        tags: [],
+      }, {
+        kind: 'method' as const,
+        name: 'capabilityCatalog',
+        signature: 'capabilityCatalog(request: CapabilityCatalogRequest): Promise<CapabilityCatalog>',
         tags: [],
       }],
       types: [],

@@ -1,17 +1,12 @@
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 import { LEAD_PROMPT, WORKER_PROMPT } from './messages.ts'
+import { commonWorkerCapabilities, leadCapabilities } from './capabilities.ts'
+import { LEAD_PRESET, WORKER_PRESET } from './workers/catalog.ts'
 
-export const LEAD_PRESET = 'may-orchestrator-lead'
-export const WORKER_PRESET = 'may-orchestrator-worker'
+export { LEAD_PRESET, WORKER_PRESET } from './workers/catalog.ts'
 type PluginRow = PresetDefinition['plugins'][number]
 
-function shell(id: string, name: string, disabled?: boolean): PluginRow {
-  return disabled === undefined ? { id, name } : { id, name, disabled }
-}
-
 export function buildPresetDefinitions(): PresetDefinition[] {
-  const bash = shell('tool-bash', '@deepseek-ai/dsh-tool-bash', process.platform === 'win32')
-  const pwsh = shell('tool-pwsh', '@deepseek-ai/dsh-tool-pwsh', process.platform !== 'win32')
   const basics: PluginRow[] = [
     {
       id: 'agent-instructions',
@@ -20,28 +15,6 @@ export function buildPresetDefinitions(): PresetDefinition[] {
     },
     { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
   ]
-  // 子智能体：与平台 standard 预设同款的 delegation 组（不含 workflow-ptc，
-  // 高层编排循环仍由黑名单拦截）。后端 spawn/fork 驻留宿主平面，这里只选择工具面。
-  const delegation: PluginRow = {
-    id: 'delegation',
-    name: 'cordis:group',
-    group: true,
-    isolate: { workflowEngine: true },
-    config: [
-      { id: 'tool-subagent-control', name: '@deepseek-ai/dsh-tool-subagent-control' },
-      { id: 'tool-subagent-list-agents', name: '@deepseek-ai/dsh-tool-subagent-control/list-agents' },
-      {
-        id: 'tool-subagent',
-        name: '@deepseek-ai/dsh-tool-subagent',
-        config: { provider: 'spawn', toolName: 'subagent', modelSelectionSettings: true },
-      },
-      {
-        id: 'tool-subagent-fork',
-        name: '@deepseek-ai/dsh-tool-subagent',
-        config: { provider: 'fork', toolName: 'subagent_fork' },
-      },
-    ],
-  }
   const compaction: PluginRow = {
     id: 'compaction',
     name: 'cordis:group',
@@ -68,52 +41,31 @@ export function buildPresetDefinitions(): PresetDefinition[] {
         {
           id: 'persona',
           name: '@deepseek-ai/dsh-persona',
-          config: { prefix: LEAD_PROMPT },
+          config: { prefix: LEAD_PROMPT, complete: true, includeRuntimeContext: false },
         },
-        ...basics,
-        // 一步查询与轻量自带工具（0.2.7 起 tool-web 被误删，一步查询一度只是空头承诺）：
-        // web（web_search/web_fetch）、fs-search（glob/grep）、fs（read/write/edit/read_image）、
-        // todo/goal 与制品交付。执行与调试类（bash/terminal/jobs/session-query/mcp-resources）
-        // 与编排旁路（subagent/schedule）仍不挂载——那些是 Worker 的活，Lead 保持轻量。
-        { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', config: { fetch: true, searchTimeoutMs: 60_000 } },
-        { id: 'tool-fs-search', name: '@deepseek-ai/dsh-tool-fs-search', config: { sampleOverCapGlobResults: false } },
-        { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' },
-        { id: 'tool-present', name: '@deepseek-ai/dsh-tool-present' },
-        { id: 'tool-todo', name: '@deepseek-ai/dsh-tool-todo', config: { allowParallelInProgress: false } },
-        { id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user' },
+        { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
+        ...leadCapabilities.map(capability => capability.plugin),
+        // request_user_input 由 Orchestrator 在 Agent 作用域注册。
         compaction,
       ],
     },
     {
       id: WORKER_PRESET,
-      name: '执行 Worker',
+      name: '通用执行',
       order: 20,
-      description: '可使用宿主与用户安装的全部工具执行任务（含子智能体与后台任务）；禁止编排循环与 orchestrator 工具，通过 task_* 上报工具汇报状态与维护待办/日程',
+      description: '执行文件、开发、联网、日程和可视化任务，可在设置中启用额外的工具和 Skill',
       plugins: [
         {
           id: 'persona',
           name: '@deepseek-ai/dsh-persona',
           // rc.2 起 persona suffix 不再支持 {{cwd}} 模板变量（严格插值，仅 provider/model）；
           // 平台 dsh-working-directory 已给每个会话注入 Current working directory，无需手写。
-          config: { prefix: WORKER_PROMPT },
+          config: { prefix: WORKER_PROMPT, complete: true, includeRuntimeContext: false },
         },
         ...basics,
-        bash,
-        pwsh,
-        { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' },
-        {
-          id: 'tool-fs-search',
-          name: '@deepseek-ai/dsh-tool-fs-search',
-          config: { sampleOverCapGlobResults: false },
-        },
-        { id: 'tool-jobs', name: '@deepseek-ai/dsh-tool-jobs' },
-        delegation,
-        // 定时/周期提醒：Worker 是根会话（delegationDepth=0），schedule 绑定并触发回本子会话。
-        { id: 'tool-schedule', name: '@deepseek-ai/dsh-tool-schedule' },
         { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
-        { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
-        { id: 'tool-todo', name: '@deepseek-ai/dsh-tool-todo', config: { allowParallelInProgress: true } },
-        { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', config: { fetch: true, searchTimeoutMs: 60_000 } },
+        ...commonWorkerCapabilities().map(({ plugin }) => plugin),
+        { id: 'command-goal', name: '@deepseek-ai/dsh-command-goal' },
         compaction,
       ],
     },

@@ -10,7 +10,6 @@ import {
   snapshotResultSchema,
   taskCompletedInputSchema,
   taskFailedInputSchema,
-  taskInputRequiredInputSchema,
   taskRunningInputSchema,
   taskTodoInputSchema,
   scheduleConsistencyError,
@@ -31,15 +30,25 @@ describe('工具输入 Zod 校验', () => {
     expect(snapshot.tasks[0].hasActiveSchedule).toBe(true)
   })
 
-  it('接受完整 dispatch 参数并规范化空白', () => {
+  it('旧问题记录缺少 ID 时按位置补齐，不丢失历史答案', () => {
+    const task = createTask({
+      id: 'task', parentSessionId: 'parent', conversationId: 'conv', predecessorTaskId: null,
+      subject: '旧提问', prompt: '执行',
+    })
+    const parsed = taskSchema.parse({ ...task, questions: [{ question: '选择？', options: [{ label: '甲' }, { label: '乙' }] }], answers: [{ id: 'q1', selected: ['甲'] }] })
+    expect(parsed.questions?.[0]).toMatchObject({ id: 'q1', options: [{ id: 'o1' }, { id: 'o2' }] })
+    expect(parsed.answers?.[0].selected).toEqual(['甲'])
+  })
+
+  it('dispatch 规范化主题并保留需求原始格式', () => {
+    const prompt = '  请查询上海天气\n    引用原文\n'
     const parsed = dispatchInputSchema.parse({
       subject: '  查询天气  ',
-      prompt: '请查询上海天气',
+      prompt,
       workspaceName: 'weather-query',
-      acceptanceCriteria: ' 给出温度 ',
     })
     expect(parsed.subject).toBe('查询天气')
-    expect(parsed.acceptanceCriteria).toBe('给出温度')
+    expect(parsed.prompt).toBe(prompt)
   })
 
   it.each(['subject', 'prompt'] as const)('dispatch 拒绝空的 %s', (field) => {
@@ -56,6 +65,9 @@ describe('工具输入 Zod 校验', () => {
     }).success).toBe(false)
     expect(dispatchInputSchema.safeParse({
       subject: '主题', prompt: '内容', scene: 'code',
+    }).success).toBe(false)
+    expect(dispatchInputSchema.safeParse({
+      subject: '主题', prompt: '内容', workspaceName: 'demo-task', acceptanceCriteria: '旧字段',
     }).success).toBe(false)
   })
 
@@ -80,11 +92,11 @@ describe('工具输入 Zod 校验', () => {
     expect(taskFailedInputSchema.safeParse({ error: 'x', reasonCode: 'unknown' }).success).toBe(false)
   })
 
-  it('task_input_required 必填 questions', () => {
-    expect(taskInputRequiredInputSchema.safeParse({}).success).toBe(false)
-    expect(taskInputRequiredInputSchema.safeParse({ progressNote: '等待用户选择城市' }).success).toBe(false)
-    const parsed = taskInputRequiredInputSchema.parse({ questions: [{ question: '要蓝色还是红色？' }] })
-    expect(parsed.questions[0]?.question).toBe('要蓝色还是红色？')
+  it('task_completed 只接收实际 Core 引用形态，不接受旧 JSON 卡片', () => {
+    const uiRef = 'ui_12345678-1234-4234-8234-123456789abc'
+    expect(taskCompletedInputSchema.parse({ result: '完成', uiRef }).uiRef).toBe(uiRef)
+    expect(taskCompletedInputSchema.safeParse({ result: '完成', card: {} }).success).toBe(false)
+    expect(taskCompletedInputSchema.safeParse({ result: '完成', uiRef: 'ui_untrusted' }).success).toBe(false)
   })
 
   it('task_running 只接受 header/progressNote；各状态工具互不收对方字段', () => {
@@ -161,12 +173,9 @@ describe('工具输入 Zod 校验', () => {
     expect(conversationIdInputSchema.safeParse({ conversationId: 'conv_1' }).success).toBe(true)
   })
 
-  it('dispatch 限制主题、需求和验收标准长度，outline 列表最多 50 项', () => {
+  it('dispatch 限制主题和需求长度，进展上报拒绝已移除的字段', () => {
     expect(dispatchInputSchema.safeParse({ subject: 'a'.repeat(201), prompt: 'p', workspaceName: 'demo-task' }).success).toBe(false)
     expect(dispatchInputSchema.safeParse({ subject: 's', prompt: 'a'.repeat(100_001), workspaceName: 'demo-task' }).success).toBe(false)
-    expect(dispatchInputSchema.safeParse({
-      subject: 's', prompt: 'p', acceptanceCriteria: 'a'.repeat(10_001),
-    }).success).toBe(false)
     expect(taskRunningInputSchema.safeParse({ outlinePatch: { tags: ['t'] } }).success).toBe(false)
     expect(taskRunningInputSchema.safeParse({ summary: '旧版本 summary 字段' }).success).toBe(false)
   })
@@ -175,10 +184,9 @@ describe('工具输入 Zod 校验', () => {
 
 describe('task_* header 与 task_todo 协议', () => {
   it('header 可选，最多 8 个字；超长拒绝', () => {
-    for (const schema of [taskRunningInputSchema, taskCompletedInputSchema, taskFailedInputSchema, taskInputRequiredInputSchema] as const) {
+    for (const schema of [taskRunningInputSchema, taskCompletedInputSchema, taskFailedInputSchema] as const) {
       const base = schema === taskCompletedInputSchema ? { result: '答案' }
         : schema === taskFailedInputSchema ? { error: 'e' }
-        : schema === taskInputRequiredInputSchema ? { questions: [{ question: 'q' }] }
         : {}
       const ok = schema.safeParse(base)
       expect(ok.success).toBe(true)

@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { createConversation, createTask, type QuestionAnswer } from '../src/types.ts'
+import { createConversation, createTask } from '../src/types.ts'
 import {
   activateConversation, statusConcludesTurn, appendOutlineSubject, classifyWorkerTurnEnd,
   failConversation, interruptTaskForRevision, reviseConversation, canTransition, failTask, interruptTaskAfterRestart,
-  isTerminal, overwriteScheduledCompletion, resumeTaskWithAnswers, settleConversation, transitionScheduledTask, transitionTask,
+  isTerminal, settleConversation, transitionTask,
 } from '../src/state-machine.ts'
 
 function pair() {
@@ -105,63 +105,7 @@ describe('task_* header', () => {
 })
 
 describe('状态迁移和修订号', () => {
-  it('已完成的定时 Task 可重开 running，再完成或失败', () => {
-    const original = {
-      ...transitionTask({ ...bgTask(), scheduleIds: ['a'] }, {
-        status: 'completed', result: '旧结果', header: '旧标题',
-      }),
-      questions: [{ id: 'q1', question: '旧问题' }],
-      answers: [{ id: 'q1', selected: ['旧答案'] }],
-      progressSteps: [{ content: '旧步骤', status: 'completed' as const }],
-    }
-    const running = transitionScheduledTask(original, { status: 'running', progressNote: '本轮开始' }, {
-      scheduleId: 'a', startedAt: '2026-11-12T08:00:00.000Z',
-    })
-    expect(running).toMatchObject({
-      id: original.id, status: 'running', result: undefined, header: undefined,
-      progressNote: '本轮开始', lastScheduleId: 'a', delivery: undefined,
-      questions: undefined, answers: undefined, progressSteps: [],
-    })
-    const completed = transitionScheduledTask(running, { status: 'completed', result: '本轮完成' }, {
-      scheduleId: 'a', startedAt: '2026-11-12T08:00:00.000Z',
-    })
-    expect(completed).toMatchObject({ id: original.id, status: 'completed', result: '本轮完成' })
 
-    const failed = transitionScheduledTask(original, { status: 'failed', error: '本轮失败' }, {
-      scheduleId: 'a', startedAt: '2026-11-12T08:00:00.000Z',
-    })
-    expect(failed).toMatchObject({ id: original.id, status: 'failed', error: '本轮失败', result: undefined })
-  })
-
-  it('定时完成只覆盖同来源的已完成 Task，并保留持久关联', () => {
-    const original = {
-      ...transitionTask({ ...bgTask(), scheduleIds: ['a', 'b'], silent: true }, {
-        status: 'completed', result: '旧结果', header: '旧标题', progressNote: '旧进展',
-      }),
-      questions: [{ id: 'q1', question: '旧问题' }],
-      answers: [{ id: 'q1', selected: ['旧答案'] }],
-      progressSteps: [{ content: '旧步骤', status: 'completed' as const }],
-    }
-    const next = overwriteScheduledCompletion(original, { result: '新结果', artifacts: ['report.md'] }, {
-      scheduleId: 'b', startedAt: '2026-11-12T08:00:00.000Z',
-    }, '2026-11-12T08:00:01.000Z')
-    expect(next).toMatchObject({
-      id: original.id, status: 'completed', result: '新结果', artifacts: ['report.md'],
-      scheduleIds: ['a', 'b'], lastScheduleId: 'b', silent: true,
-      questions: undefined, answers: undefined, progressSteps: [],
-      startedAt: '2026-11-12T08:00:00.000Z', endedAt: '2026-11-12T08:00:01.000Z',
-      revision: original.revision + 1,
-    })
-    expect(next.delivery).toBeUndefined()
-    expect(next.header).toBeUndefined()
-    expect(next.progressNote).toBeUndefined()
-    expect(() => overwriteScheduledCompletion(original, { result: '错误来源' }, {
-      scheduleId: 'c', startedAt: 'now',
-    })).toThrow('cannot accept completion')
-    expect(() => overwriteScheduledCompletion({ ...original, status: 'running' }, { result: '运行中' }, {
-      scheduleId: 'a', startedAt: 'now',
-    })).toThrow('cannot accept completion')
-  })
 
   it('failed 上报写入拍平存储', () => {
     const queued = bgTask()
@@ -174,7 +118,7 @@ describe('状态迁移和修订号', () => {
       error: '权限不足',
       reasonCode: 'permission_denied',
     })
-    expect(failed.questions).toBeUndefined()
+    expect(failed.questions).toEqual([{ id: 'q1', question: '旧问题' }])
     expect(failed.error).toBe('权限不足')
     expect(failed.reasonCode).toBe('permission_denied')
 
@@ -199,7 +143,7 @@ describe('状态迁移和修订号', () => {
       .toEqual({ state: 'pending', attempts: 0 })
     expect(transitionTask(bgTask(), {
       status: 'input_required',
-      questions: [{ id: 'q1', question: 'q?' }],
+      pendingRequests: [{ requestId: 'req-1', title: 'q?' }],
     }).delivery).toBeUndefined()
     expect(transitionTask(bgTask(), {
       status: 'failed',
@@ -214,7 +158,7 @@ describe('状态迁移和修订号', () => {
     expect(transitionTask(silent, { status: 'completed', result: 'ok' }).delivery).toBeUndefined()
     expect(transitionTask(silent, {
       status: 'input_required',
-      questions: [{ id: 'q1', question: 'q?' }],
+      pendingRequests: [{ requestId: 'req-1', title: 'q?' }],
     }).delivery).toBeUndefined()
     expect(transitionTask(silent, {
       status: 'failed', error: 'e', reasonCode: 'network',
@@ -237,37 +181,23 @@ describe('状态迁移和修订号', () => {
 })
 
 describe('用户回答后重开任务', () => {
-  it('input_required 任务可由 Host 原子恢复为 running，并保留问题与作答留痕', () => {
-    let task = bgTask()
-    task = transitionTask(task, { status: 'running', header: '等待确认' })
-    task = transitionTask(task, {
-      status: 'input_required',
-      questions: [{ id: 'q1', question: '选 A 还是 B？' }],
-    })
-    const answers: QuestionAnswer[] = [{ id: 'q1', selected: ['A'] }]
-    task = resumeTaskWithAnswers(task, answers)
-    expect(task.status).toBe('running')
-    expect(task.answers).toEqual(answers)
-    expect(task.questions?.[0]?.question).toBe('选 A 还是 B？')
-    expect(task.endedAt).toBeUndefined()
-    expect(task.delivery).toBeUndefined()
-    expect(task.progressNote).toContain('回答')
-    expect(isTerminal('input_required')).toBe(false)
-    expect(task.startedAt).toBeDefined()
-    task = transitionTask(task, { status: 'running', progressNote: '处理中' })
-    task = transitionTask(task, { status: 'completed', result: '完成' })
-    expect(task.answers).toEqual(answers)
-    expect(task.questions?.[0]?.question).toBe('选 A 还是 B？')
-
-    expect(() => resumeTaskWithAnswers(transitionTask(bgTask(), {
-      status: 'completed', result: 'done',
-    }), answers)).toThrow(/not awaiting user input/)
+  it('Core 待答列表清空后可在同一任务恢复 running', () => {
+    const pendingRequests = [{ requestId: 'req-1', title: '继续吗？' }]
+    const waiting = transitionTask(bgTask(), { status: 'input_required', pendingRequests })
+    expect(waiting.pendingRequests).toEqual(pendingRequests)
+    expect(waiting.delivery).toBeUndefined()
+    const running = transitionTask(waiting, { status: 'running' })
+    expect(running.status).toBe('running')
+    expect(running.pendingRequests).toBeUndefined()
+    expect(running.startedAt).toBeDefined()
+    expect(isTerminal(waiting.status)).toBe(false)
   })
+
 })
 
 describe('改单中断与 Worker 提问', () => {
   it('等待用户作答的任务仍可停止、失败和重启中断', () => {
-    const waiting = transitionTask(bgTask(), { status: 'input_required', questions: [{ id: 'q1', question: '继续吗？' }] })
+    const waiting = transitionTask(bgTask(), { status: 'input_required', pendingRequests: [{ requestId: 'req-1', title: '继续吗？' }] })
     expect(interruptTaskForRevision(waiting, '新需求').status).toBe('interrupted')
     expect(interruptTaskAfterRestart(waiting).status).toBe('interrupted')
     expect(failTask(waiting, '轮次结束').status).toBe('failed')
@@ -307,9 +237,9 @@ describe('改单中断与 Worker 提问', () => {
     let { conv } = pair()
     const waiting = transitionTask(bgTask(), {
       status: 'input_required',
-      questions: [{ id: 'q1', question: '要做 PvP 还是 PvE？' }],
+      pendingRequests: [{ requestId: 'req-1', title: '要做 PvP 还是 PvE？' }],
     })
-    expect(waiting.questions?.[0]?.question).toBe('要做 PvP 还是 PvE？')
+    expect(waiting.pendingRequests?.[0]?.title).toBe('要做 PvP 还是 PvE？')
     expect(waiting.delivery).toBeUndefined()
     conv = settleConversation(conv, waiting)
     expect(conv.state).toBe('input_required')
@@ -323,13 +253,13 @@ describe('改单中断与 Worker 提问', () => {
   })
 })
 
-describe('card 字段', () => {
+describe('uiRef 字段', () => {
   const base = () => createTask({ id: 't1', parentSessionId: 'p1', conversationId: 'c1', predecessorTaskId: null, subject: '查距离', prompt: 'p' })
 
-  it('completed 时 card 随 transitionTask 持久化', () => {
-    const card = { title: '对比', items: [{ type: 'table', columns: ['a'], rows: [['1']] }] }
-    const task = transitionTask({ ...base(), status: 'running' }, { status: 'completed', result: 'ok', card })
-    expect(task.card).toEqual(card)
+  it('completed 时保存同一派发的 Core 引用', () => {
+    const uiRef = 'ui_12345678-1234-4234-8234-123456789abc'
+    const task = transitionTask({ ...base(), status: 'running' }, { status: 'completed', result: 'ok', uiRef })
+    expect(task.uiRef).toBe(uiRef)
   })
 
   it('running 迁移不携带终态字段（输入类型已收敛）', () => {
@@ -339,13 +269,5 @@ describe('card 字段', () => {
     expect(task.error).toBeUndefined()
   })
 
-  it('cardValidationError：非 object / 超 16KB / 含三反引号', async () => {
-    const { cardValidationError } = await import('../src/types.ts')
-    expect(cardValidationError('string')).toContain('expected object')
-    expect(cardValidationError([1])).toContain('expected object')
-    expect(cardValidationError({ big: 'x'.repeat(16385) })).toContain('exceeds 16384')
-    expect(cardValidationError({ big: '中'.repeat(6000) })).toContain('exceeds 16384')
-    expect(cardValidationError({ ok: true })).toBeUndefined()
-    expect(cardValidationError({ fence: '```dsh-ui' })).toContain('fence marker')
-  })
+
 })

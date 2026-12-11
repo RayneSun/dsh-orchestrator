@@ -10,12 +10,14 @@ describe('Orchestrator agent presets', () => {
     expect(presets.map(preset => preset.id)).toEqual([LEAD_PRESET, WORKER_PRESET])
   })
 
-  it('每个 agent-instructions 行都提供必需的 maxBytes', () => {
-    for (const preset of presets) {
-      const rows = preset.plugins.filter(row => row.name === '@deepseek-ai/dsh-agent-instructions')
-      expect(rows).toHaveLength(1)
-      expect(rows[0]!.config).toMatchObject({ maxBytes: 65536 })
-    }
+  it('只有执行会话挂载 AGENTS，Lead 使用自包含完整 persona 且文件只读', () => {
+    const lead = byId.get(LEAD_PRESET)!.plugins
+    expect(lead.find(row => row.id === 'persona')!.config).toMatchObject({ complete: true, includeRuntimeContext: false })
+    expect(lead.find(row => row.id === 'tool-fs')!.config).toMatchObject({ read: true, readImage: true, write: false, edit: false, applyPatch: false })
+    for (const id of ['agent-instructions', 'tool-todo', 'tool-skill', 'skill-filesystem']) expect(lead.some(row => row.id === id)).toBe(false)
+    const instructions = byId.get(WORKER_PRESET)!.plugins.filter(row => row.id === 'agent-instructions')
+    expect(instructions).toHaveLength(1)
+    expect(instructions[0].config).toMatchObject({ maxBytes: 65536 })
   })
 
   it('压缩插件放在独立 isolate group 中', () => {
@@ -44,6 +46,10 @@ describe('Orchestrator agent presets', () => {
       '@deepseek-ai/dsh-skill-filesystem',
       '@deepseek-ai/dsh-tool-todo',
       '@deepseek-ai/dsh-tool-web',
+      '@deepseek-ai/dsh-tool-goal',
+      '@deepseek-ai/dsh-command-goal',
+      '@deepseek-ai/dsh-tool-present',
+      '@deepseek-ai/dsh-plugin-manager/tools',
       '@deepseek-ai/dsh-persona',
       // 子智能体工具组（spawn/fork 与控制面）
       '@deepseek-ai/dsh-tool-subagent',
@@ -52,11 +58,8 @@ describe('Orchestrator agent presets', () => {
       expect(names.has(name)).toBe(true)
     }
     for (const name of [
-      // 不面向终端用户：提问、文件卡片、目标管理（目标由 Orchestrator 负责）
+      // 原生提问由增强问题通道替代；高层编排循环不组合。
       '@deepseek-ai/dsh-tool-ask-user',
-      '@deepseek-ai/dsh-tool-present',
-      '@deepseek-ai/dsh-tool-goal',
-      '@deepseek-ai/dsh-command-goal',
       // 禁止高层编排循环
       '@deepseek-ai/dsh-tool-workflow',
       '@deepseek-ai/dsh-tool-ralph',
@@ -66,16 +69,13 @@ describe('Orchestrator agent presets', () => {
     }
   })
 
-  it('Worker persona 固化了 task_* 协议和通用约束', () => {
+  it('common persona 只提供通用执行约束', () => {
     const persona = byId.get(WORKER_PRESET)!.plugins.find(row => row.id === 'persona')
     const prefix = String((persona!.config as { prefix: string }).prefix)
-    expect(prefix).toContain('task_completed')
-    expect(prefix).toContain('completed')
+    expect(prefix).not.toMatch(/task_(running|completed|failed|todo)/)
     expect(prefix).toContain('工作区')
-    // 安全边界（memory 纪律由 dsh-personal-memory 自身注入，不在 persona 双写）
-    expect(prefix).toContain('reasonCode')
-    expect(prefix).toContain('系统阻碍')
-    expect(prefix).toContain('input_required')
+    expect(prefix).toContain('用户个人文件和系统缓存绝不擅自删除')
+    expect(prefix).not.toContain('request_user_input')
     expect(prefix).toContain('subagent')
     expect(prefix).not.toContain('禁止再派生')
   })
