@@ -1,6 +1,6 @@
 # DSH Orchestrator
 
-`@cmjt/dsh-orchestrator` 为 DSH Web 提供主控助理、持久执行会话和任务看板。当前候选版本为 **0.4.1-alpha.3**，使用 DSH `0.3.0-rc.1` 和 [Interaction Core 配套归档](docs/deployment.md)。Node.js 要求 `^24.22.3 || >=26.13.1`。
+`@cmjt/dsh-orchestrator` 为 DSH Web 提供主控助理、持久执行会话和任务看板。当前候选版本为 **0.4.1-alpha.4**，使用 DSH `0.3.0-rc.2` 和 [Interaction Core 配套归档](docs/deployment.md)。Node.js 要求 `^24.22.3 || >=26.13.1`。
 
 - [能力模块配置与 YAML 接入](docs/capability-modules.md)
 - [看板及受管制品接口](docs/board-api.md)
