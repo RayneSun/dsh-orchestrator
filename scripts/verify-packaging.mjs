@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { validateTypertManifest } from '@deepseek-ai/dsh-typert-loader'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
@@ -58,6 +59,7 @@ if (/require\(["'](?:node:)?process["']\)/.test(client)) fail('client requires t
 
 const { TYPERT: host } = await import(new URL('../lib/typert.host.js', import.meta.url))
 const { TYPERT_REMOTE: remote } = await import(new URL('../lib/typert.remote-client.js', import.meta.url))
+validateTypertManifest(pkg.name, host)
 if (host?.face !== 'host') fail('host typert face missing')
 const expectedIds = ['snapshot', 'setScheduleStatus', 'checkWorkerTools', 'capabilityCatalog']
   .map(method => `${pkg.name}#orchestrator/${method}`).sort()

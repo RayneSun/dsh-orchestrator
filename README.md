@@ -2,7 +2,7 @@
 
 DSH 主控助理编排插件，也是一个开箱即用的个人助理能力包。Lead 主会话只负责理解需求、维护路由卡、派发任务和转述结果；持久子会话保存完整执行上下文，每次派发对应一条 TaskRun。
 
-当前版本 **0.4.1-alpha.1**，包名为 **`@cmjt/dsh-orchestrator`**。与 Interaction Core 配套部署。现有 domain v3 的会话、任务和日程继续读取，旧问题与卡片按只读历史展示。
+当前版本 **0.4.1-alpha.2**，包名为 **`@cmjt/dsh-orchestrator`**。与 Interaction Core 配套部署。现有 domain v3 的会话、任务和日程继续读取，旧问题与卡片按只读历史展示。
 
 - [看板数据接口](docs/board-api.md)
 - [能力模块配置与 YAML 导入](docs/capability-modules.md)

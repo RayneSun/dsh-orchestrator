@@ -1,6 +1,6 @@
 # Web 部署与回滚
 
-3080 运行在 Apple container `dsh-orchestrator-dev`。Alpha `0.4.1-alpha.1` 需要 DSH `0.3.0-rc.1` Web 与 Node.js `^24.22.3 || >=26.13.1`。容器 CLI 路径为 `/usr/local/bin/dsh`。Web profile 位于 `/root/.dsh/profiles/web`，编排存储位于 `/root/.dsh/storages/orchestrator`。
+3080 运行在 Apple container `dsh-orchestrator-dev`。Alpha `0.4.1-alpha.2` 需要 DSH `0.3.0-rc.1` Web 与 Node.js `^24.22.3 || >=26.13.1`。容器 CLI 路径为 `/usr/local/bin/dsh`。Web profile 位于 `/root/.dsh/profiles/web`，编排存储位于 `/root/.dsh/storages/orchestrator`。
 
 ## 上一组验收归档
 
@@ -20,7 +20,7 @@
 
 ```sh
 container exec dsh-orchestrator-dev /usr/local/bin/dsh plugin --profile web remove @cmjt/dsh-orchestrator
-container exec dsh-orchestrator-dev /usr/local/bin/dsh plugin --profile web add /workspace/dsh-orchestrator/dist/cmjt-dsh-orchestrator-0.4.1-alpha.1.tgz
+container exec dsh-orchestrator-dev /usr/local/bin/dsh plugin --profile web add /workspace/dsh-orchestrator/dist/cmjt-dsh-orchestrator-0.4.1-alpha.2.tgz
 ./scripts/start-dsh-web-container.sh --restart
 ```
 

@@ -70,7 +70,6 @@ function buildDescriptor(id: string, method: string, requestType: string, reques
       typeSymbol: `${PACKAGE}#orchestrator/${method}:result`,
       create: () => resultSchema,
     },
-    sourceLocation: { file: 'src/service.ts', line: 0, column: 0 },
   }
 }
 
