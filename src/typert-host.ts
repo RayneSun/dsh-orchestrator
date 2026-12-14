@@ -1,8 +1,15 @@
 import { TYPERT_REMOTE } from './remote.ts'
 
-/** 手写 Host FaceModel：供 typert-loader 在不修改官方 DSH 的前提下注册 strict descriptor。 */
+const signatures = {
+  snapshot: 'snapshot(request: SnapshotRequest): Promise<Snapshot>',
+  setScheduleStatus: 'setScheduleStatus(request: SetScheduleStatusRequest): Promise<SetScheduleStatusResult>',
+  checkWorkerTools: 'checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult>',
+  capabilityCatalog: 'capabilityCatalog(request: CapabilityCatalogRequest): Promise<CapabilityCatalog>',
+}
+
+/** The loader validates the Host face and the shared strict RPC descriptors. */
 export const TYPERT = {
-  package: '@cmjt/dsh-orchestrator',
+  package: TYPERT_REMOTE.package,
   face: 'host' as const,
   schemas: [],
   model: {
@@ -10,27 +17,12 @@ export const TYPERT = {
       key: 'orchestrator',
       exportName: 'OrchestratorService',
       tags: [],
-      members: [{
+      members: Object.entries(signatures).map(([name, signature]) => ({
         kind: 'method' as const,
-        name: 'snapshot',
-        signature: 'snapshot(request: SnapshotRequest): Promise<Snapshot>',
+        name,
+        signature,
         tags: [],
-      }, {
-        kind: 'method' as const,
-        name: 'setScheduleStatus',
-        signature: 'setScheduleStatus(request: SetScheduleStatusRequest): Promise<SetScheduleStatusResult>',
-        tags: [],
-      }, {
-        kind: 'method' as const,
-        name: 'checkWorkerTools',
-        signature: 'checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult>',
-        tags: [],
-      }, {
-        kind: 'method' as const,
-        name: 'capabilityCatalog',
-        signature: 'capabilityCatalog(request: CapabilityCatalogRequest): Promise<CapabilityCatalog>',
-        tags: [],
-      }],
+      })),
       types: [],
     }],
     events: [],

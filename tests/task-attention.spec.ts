@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { BOARD_KIND, watchTaskBoard } from '../src/client/task-attention.ts'
+import { BOARD_KIND, subscribeBoardSnapshot, watchTaskBoard } from '../src/client/task-attention.ts'
 import type { TaskSnapshot, TaskStatus } from '../src/types.ts'
 
 function task(status: TaskStatus, requests = status === 'input_required' ? ['req-1'] : [], id = 'task-1'): TaskSnapshot {
@@ -11,7 +11,7 @@ function task(status: TaskStatus, requests = status === 'input_required' ? ['req
 }
 
 function ok(tasks: TaskSnapshot[]) {
-  return { ok: true as const, value: { tasks } }
+  return { ok: true as const, value: { tasks, conversations: [], schedules: [] } }
 }
 
 async function flush(): Promise<void> {
@@ -58,6 +58,38 @@ function createHarness(options?: { expanded?: boolean, activeKind?: string, init
 }
 
 describe('任务看板提醒', () => {
+  it('同一主会话共享快照，其他会话独立读取', async () => {
+    const result = ok([task('running')])
+    const snapshot = vi.fn(async ({ parentSessionId }: { parentSessionId: string }) =>
+      parentSessionId === 'lead' ? result : ok([]))
+    const client = { snapshot }
+    const unsubscribe = vi.fn()
+    const events = { $on: vi.fn(() => unsubscribe) }
+    const header = vi.fn()
+    const board = vi.fn()
+    const other = vi.fn()
+    const feeds = [
+      subscribeBoardSnapshot(client, events, 'lead', header),
+      subscribeBoardSnapshot(client, events, 'lead', board),
+      subscribeBoardSnapshot(client, events, 'other', other),
+    ]
+    try {
+      await flush()
+      expect(snapshot.mock.calls).toEqual([[{ parentSessionId: 'lead' }], [{ parentSessionId: 'other' }]])
+      expect(header).toHaveBeenCalledWith(result)
+      expect(board).toHaveBeenCalledWith(result)
+      expect(other).toHaveBeenCalledWith(ok([]))
+      feeds[0].dispose()
+      expect(unsubscribe).not.toHaveBeenCalled()
+      await feeds[1].refresh()
+      expect(header).toHaveBeenCalledTimes(1)
+      expect(board).toHaveBeenCalledTimes(2)
+    } finally {
+      for (const feed of feeds.slice(1)) feed.dispose()
+    }
+    expect(unsubscribe).toHaveBeenCalledTimes(2)
+  })
+
   it('成功派发激活入口，每轮新任务都会展开，排队和启动失败不会触发', async () => {
     const harness = createHarness()
     try {

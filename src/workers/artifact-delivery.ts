@@ -27,22 +27,21 @@ export async function inspectWorkerArtifact(workspace: string, path: string, sig
 }
 
 export type Presented = Extract<SessionEvent, { type: 'deliverables/presented' }>
-export function noticeIdsForPresentation(history: readonly SessionEvent[], event: Presented): Set<string> {
-  const ids = new Set<string>()
-  for (const entry of history) {
-    if (entry.seq >= event.seq) break
-    if (entry.type === 'turn/start' || entry.type === 'turn/end') ids.clear()
-    if (entry.type === 'user/message' && entry.data.source.kind === 'orchestrator' && entry.data.source.form === 'notice') ids.add(String(entry.data.id))
-  }
-  return ids
+export function workerNoticeIds(turnEvents: readonly SessionEvent[]): Set<string> {
+  return new Set(turnEvents.flatMap(event => event.type === 'user/message'
+    && event.data.source.kind === 'orchestrator' && event.data.source.form === 'notice' ? [String(event.data.id)] : []))
 }
 
-export async function presentedArtifactIndex(artifact: ArtifactDelivery, workspace: string, files: Presented['data']['files']): Promise<number> {
+export async function presentedPaths(files: Presented['data']['files']): Promise<Map<string, number>> {
+  const paths = await Promise.all(files.map(({ path }) => isAbsolute(path) ? realpath(path).catch(() => undefined) : undefined))
+  const indices = new Map<string, number>()
+  paths.forEach((path, index) => { if (path !== undefined) indices.set(path, index) })
+  return indices
+}
+
+export async function matchesWorkerArtifact(artifact: ArtifactDelivery, workspace: string): Promise<boolean> {
   try {
     const current = await inspectWorkerArtifact(workspace, artifact.path)
-    if (current.canonicalPath !== artifact.canonicalPath || current.sha256 !== artifact.sha256) return -1
-    const paths = await Promise.all(files.map(async ({ path }) =>
-      isAbsolute(path) ? await realpath(path).catch(() => undefined) : undefined))
-    return paths.lastIndexOf(current.canonicalPath)
-  } catch { return -1 }
+    return current.canonicalPath === artifact.canonicalPath && current.sha256 === artifact.sha256
+  } catch { return false }
 }

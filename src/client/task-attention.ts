@@ -3,10 +3,61 @@ import type { Snapshot } from '../types.ts'
 export const BOARD_KIND = 'orchestratorBoard'
 export const BOARD_REVEAL_EVENT = 'orchestrator:board-reveal'
 
-interface AttentionSnapshotClient {
-  snapshot(request: { parentSessionId: string }): Promise<
-    { ok: true; value: Pick<Snapshot, 'tasks'> } | { ok: false; error?: { message?: string } }
-  >
+type SnapshotResult = { ok: true; value: Snapshot } | { ok: false; error?: { message?: string } }
+interface SnapshotClient {
+  snapshot(request: { parentSessionId: string }): Promise<SnapshotResult>
+}
+type RemoteEvents = { $on(event: string, listener: () => void): () => void }
+type SnapshotListener = (result: SnapshotResult) => void
+
+const snapshots = new WeakMap<SnapshotClient, Map<string, ReturnType<typeof watchSnapshot>>>()
+
+/** The header and the open board share one scoped RPC, event subscription and reconnect poll. */
+export function subscribeBoardSnapshot(client: SnapshotClient, events: RemoteEvents, sessionId: string, listener: SnapshotListener) {
+  const sessions = snapshots.get(client) ?? new Map()
+  snapshots.set(client, sessions)
+  const feed = sessions.get(sessionId) ?? watchSnapshot(client, events, sessionId)
+  sessions.set(sessionId, feed)
+  feed.listeners.add(listener)
+  if (feed.current) listener(feed.current)
+  return {
+    refresh: feed.refresh,
+    dispose() {
+      feed.listeners.delete(listener)
+      if (feed.listeners.size) return
+      sessions.delete(sessionId)
+      feed.dispose()
+    },
+  }
+}
+
+function watchSnapshot(client: SnapshotClient, events: RemoteEvents, parentSessionId: string) {
+  const listeners = new Set<SnapshotListener>()
+  let current: SnapshotResult | undefined
+  let loading = false
+  let pending = false
+  async function refresh() {
+    pending = true
+    if (loading) return
+    loading = true
+    while (pending && listeners.size) {
+      pending = false
+      const result = await Promise.resolve().then(() => client.snapshot({ parentSessionId })).catch(error =>
+        ({ ok: false as const, error: { message: error instanceof Error ? error.message : String(error) } }))
+      current = result
+      for (const listener of listeners) listener(result)
+    }
+    loading = false
+  }
+  let unsubscribe: (() => void) | undefined
+  try { unsubscribe = events.$on('commands/change', refresh) }
+  catch { /* Polling also covers disconnections. */ }
+  const timer = setInterval(refresh, 5000)
+  queueMicrotask(refresh)
+  return {
+    listeners, refresh, get current() { return current },
+    dispose() { clearInterval(timer); unsubscribe?.() },
+  }
 }
 
 interface AttentionSidebar {
@@ -28,22 +79,17 @@ export function revealTaskBoard(sidebar: AttentionSidebar, sessionId: string): v
 /** 已派发任务激活入口，新派发和新待答各自触发展开。 */
 export function watchTaskBoard(options: {
   sessionId: string
-  orchestrator: AttentionSnapshotClient
-  remoteEvents: { $on(event: string, listener: () => void): () => void }
+  orchestrator: SnapshotClient
+  remoteEvents: RemoteEvents
   sidebarRight: AttentionSidebar
   onActivation(activated: boolean): void
   onDispatch(): void
 }): () => void {
   const { sessionId, orchestrator, remoteEvents, sidebarRight, onActivation, onDispatch } = options
   let previous: { dispatched: Set<string>; requests: Set<string> } | undefined
-  let disposed = false
-  let loading = false
-  let refreshPending = false
-
-  const refresh = async (): Promise<void> => {
+  return subscribeBoardSnapshot(orchestrator, remoteEvents, sessionId, result => {
     try {
-      const result = await orchestrator.snapshot({ parentSessionId: sessionId })
-      if (disposed || result.ok !== true) return
+      if (!result.ok) return
       const tasks = result.value.tasks.filter(isDispatchedTask)
       const dispatched = new Set(tasks.map(task => task.id))
       const requests = new Set(tasks.flatMap(task =>
@@ -67,30 +113,5 @@ export function watchTaskBoard(options: {
     } catch {
       // 看板正文负责展示读取错误；后台监听不重复弹错。
     }
-  }
-
-  const load = async (): Promise<void> => {
-    refreshPending = true
-    if (loading) return
-    loading = true
-    while (refreshPending && !disposed) {
-      refreshPending = false
-      await refresh()
-    }
-    loading = false
-  }
-
-  void load()
-  const timer = setInterval(() => { void load() }, 5000)
-  let disposeEvent: (() => void) | undefined
-  try {
-    disposeEvent = remoteEvents.$on('commands/change', () => { void load() })
-  } catch {
-    // 轮询作为事件不可用时的兜底。
-  }
-  return () => {
-    disposed = true
-    clearInterval(timer)
-    disposeEvent?.()
-  }
+  }).dispose
 }

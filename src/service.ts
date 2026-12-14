@@ -21,7 +21,7 @@ import { deliveryNotice, renderWorkerCapabilities, revisionPrompt, todoProjectio
 import { type ScheduleServiceLike, type SessionActivityGroup } from './host-contracts.ts'
 import { DISPATCH_TOOL_PARAMETERS } from './tool-parameters.ts'
 import {
-  capabilityCatalogRequestSchema, checkWorkerToolsRequestSchema,
+  capabilityCatalogRequestSchema, checkWorkerToolsRequestSchema, TYPERT_REMOTE,
   type CapabilityCatalog, type CapabilityCatalogRequest, type CheckWorkerToolsRequest, type CheckWorkerToolsResult,
   type SetScheduleStatusRequest, type SnapshotRequest,
 } from './remote.ts'
@@ -39,11 +39,11 @@ import { registerModuleContext, skillLookup } from './workers/module-context.ts'
 import { acquireStandardScope, installStandardTools } from './workers/standard-capabilities.ts'
 import { commonWorkerCoreTools, commonWorkerToolNames } from './capabilities.ts'
 import { discardRecoveredDispatches, WorkerExecutions, type WorkerExecution } from './workers/execution.ts'
-import { inspectWorkerArtifact, noticeIdsForPresentation, presentedArtifactIndex, type Presented } from './workers/artifact-delivery.ts'
+import { inspectWorkerArtifact, matchesWorkerArtifact, presentedPaths, workerNoticeIds, type Presented } from './workers/artifact-delivery.ts'
 import { normalizeCompletedDisplay } from './workers/completed-display.ts'
 import { isWorkerReportTool, registerWorkerTools, sharedJsonOutput } from './workers/tools.ts'
 import { pendingWorkerRequests, requireInteractionCore, revokeWorkerInteraction, taskStatusEvent } from './interaction.ts'
-import { capabilitySection, cleanLegacyGuidance, installPromptPolicy } from './workers/prompt-policy.ts'
+import { capabilitySection, installPromptPolicy } from './workers/prompt-policy.ts'
 import { normalizeProgressSteps } from './progress.ts'
 import { readModelAttribution, withModelAttribution } from './model-info.ts'
 import { buildChildWorkspace } from './workspaces.ts'
@@ -272,11 +272,15 @@ export class OrchestratorService extends TypertRemoteService {
   private recoveryTimer: ReturnType<typeof setInterval> | undefined
 
   constructor(private readonly hostCtx: Context, private readonly configRefs?: OrchestratorConfigRefs) {
-    super(hostCtx, 'orchestrator', { namespace: 'orchestrator' })
-    this.markRemote('snapshot')
-    this.markRemote('setScheduleStatus')
-    this.markRemote('checkWorkerTools')
-    this.markRemote('capabilityCatalog')
+    super(hostCtx, 'orchestrator')
+    // This bundle does not lower TC39 decorators. Register the same markers using the wire declarations.
+    for (const { method } of TYPERT_REMOTE.descriptors) {
+      Remote<OrchestratorService, [never], Promise<unknown>>(this[method], {
+        kind: 'method', name: method, static: false, private: false, metadata: undefined,
+        addInitializer: initialize => initialize.call(this),
+        access: { has: target => method in target, get: target => target[method] },
+      })
+    }
     this.workerCatalog = new WorkerCatalog(configRefs?.workers)
     this.ready = this.start()
   }
@@ -334,20 +338,6 @@ export class OrchestratorService extends TypertRemoteService {
 
   async [Service.init](): Promise<void> {
     await this.ready
-  }
-
-  /** Standalone tsdown does not run Typert's decorator lowering; use its public decorator API once per instance. */
-  private markRemote(method: 'snapshot' | 'setScheduleStatus' | 'checkWorkerTools' | 'capabilityCatalog'): void {
-    const prototype = Object.getPrototypeOf(this) as Record<typeof method, unknown>
-    let initializer: (() => void) | undefined
-    Remote(method)(prototype[method] as never, {
-      kind: 'method',
-      name: method,
-      static: false,
-      private: false,
-      addInitializer: (fn: () => void) => { initializer = fn },
-    } as never)
-    initializer?.call(this)
   }
 
   private async start(): Promise<void> {
@@ -464,15 +454,13 @@ export class OrchestratorService extends TypertRemoteService {
         ...conv,
         hasActiveSchedule: Boolean(this.activeScheduleIds.get(conv.childSessionId)?.size),
       }))
-    const ids = new Set(conversations.map(conv => conv.id))
-    const titles = new Map(conversations.map(conv => [conv.id, conv.title]))
-    const children = new Map(conversations.map(conv => [conv.id, conv.childSessionId]))
+    const byId = new Map(conversations.map(conv => [conv.id, conv]))
     const tasks = [...this.tasks().entries()]
       .map(([, task]) => task)
-      .filter(task => ids.has(task.conversationId))
+      .filter(task => byId.has(task.conversationId))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .map(task => {
-        const active = this.activeScheduleIds.get(children.get(task.conversationId) ?? '')
+        const active = this.activeScheduleIds.get(byId.get(task.conversationId)!.childSessionId)
         const { settlement: _receipt, questionRequestId: _legacyRequestId, ...record } = task
         return { ...record, hasActiveSchedule: task.scheduleIds.some(id => active?.has(id)) }
       })
@@ -480,7 +468,7 @@ export class OrchestratorService extends TypertRemoteService {
       .map(([, item]) => item)
       .filter(item => item.parentSessionId === parentSessionId)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-      .map(item => ({ ...item, conversationTitle: titles.get(item.conversationId) ?? '' }))
+      .map(item => ({ ...item, conversationTitle: byId.get(item.conversationId)?.title ?? '' }))
     return { conversations, tasks, schedules }
   }
 
@@ -494,7 +482,7 @@ export class OrchestratorService extends TypertRemoteService {
     await this.ready
     await this.serialize(async () => {
       const item = this.schedules().get(request.scheduleId)
-      if (!item) throw new Error(`schedule not found: ${request.scheduleId}`)
+      if (!item || item.status === 'cancelled') throw new Error('日程不存在或已作废')
       const now = timestamp()
       await this.schedules().put(item.id, {
         ...item,
@@ -722,7 +710,7 @@ export class OrchestratorService extends TypertRemoteService {
         if (this.composedPreset(agent) === WORKER_PRESET) await this.configureCommonWorker(agent)
         else {
           if (this.isWorkerPreset(agent)) this.registerWorkerGenui(agent)
-          this.keep(agent, cleanLegacyGuidance(agent))
+          installSkillHistoryPolicy(this.hostCtx, agent, undefined, dispose => this.keep(agent, dispose))
         }
       }
       finally { await teardown }
@@ -755,7 +743,6 @@ export class OrchestratorService extends TypertRemoteService {
     const availableWorkers = () => this.workerCatalog.available(() => this.hostCtx.agentPresets.list())
     const keep = (dispose: () => unknown) => this.keep(agent, dispose)
     installPromptPolicy(agent, keep)
-    keep(cleanLegacyGuidance(agent))
     keep(scoped.systemPrompt.section({
       name: capabilitySection, order: 609, interpolate: false, text: '',
     }))
@@ -809,7 +796,6 @@ export class OrchestratorService extends TypertRemoteService {
     this.keep(agent, agent.ctx.tools.register(core.createUi))
     const keep = (dispose: () => unknown) => this.keep(agent, dispose)
     installPromptPolicy(agent, keep)
-    keep(cleanLegacyGuidance(agent))
     installCommonWorkerPolicy(this.hostCtx, agent, () => this.workerAllowlist(), () => this.presetSkills(agent), keep)
     registerModuleContext(this.hostCtx, agent, () => moduleTargets(this.moduleConfig().modules, 'worker'),
       () => this.presetSkills(agent), keep)
@@ -959,7 +945,7 @@ export class OrchestratorService extends TypertRemoteService {
       }
       this.keep(agent, scoped.tools.guard(exec => isWorkerToolForbidden(exec.name)))
       this.registerWorkerGenui(agent)
-      this.keep(agent, cleanLegacyGuidance(agent))
+      installSkillHistoryPolicy(this.hostCtx, agent, undefined, dispose => this.keep(agent, dispose))
     }
     const executions = new WorkerExecutions(
       rootCallId => revokeWorkerInteraction(this.hostCtx, childSessionId, rootCallId),
@@ -1421,7 +1407,8 @@ export class OrchestratorService extends TypertRemoteService {
   private async modelAvailable(selection: ModelSelectionLike): Promise<boolean | undefined> {
     if (!hasExactModel(selection)) return undefined
     try {
-      const catalog = await this.hostCtx.modelController.catalog()
+      const catalog = await this.hostCtx.get('modelController')?.catalog()
+      if (!catalog) return undefined
       const group = catalog.groups.find(item => item.id === selection.provider)
       if (!group) return catalog.failures.some(item => item.id === selection.provider) ? undefined : false
       const model = group.models.find(item => item.id === selection.model)
@@ -1440,7 +1427,7 @@ export class OrchestratorService extends TypertRemoteService {
       ...parent.options,
       provider: selection.provider,
       model: selection.model,
-      ...selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {},
+      reasoningEffort: selection.reasoningEffort,
     }
   }
 
@@ -1839,33 +1826,38 @@ export class OrchestratorService extends TypertRemoteService {
   }
 
   private async confirmWorkerPresentation(session: Agent['session'], event: Presented, turnStart: number): Promise<void> {
+    const core = requireInteractionCore(this.hostCtx)
+    if (!core.confirmDelivery) return
     const sessionId = String(session.id)
-    const notices = noticeIdsForPresentation(await session.readEvents(SessionLogOffset(turnStart), SessionLogOffset(event.seq)), event)
+    const notices = workerNoticeIds(await session.readEvents(SessionLogOffset(turnStart), SessionLogOffset(event.seq)))
     if (!notices.size) return
-    const tasks = [...this.tasks().entries()].flatMap(([, task]) =>
-      task.settlement?.artifacts?.length && notices.has(this.currentArtifactNotice(task, session) ?? '') ? [task] : [])
+    const tasks = [...this.tasks().entries()].map(([, task]) => task).filter(task =>
+      task.settlement?.artifacts?.length && notices.has(this.currentArtifactNotice(task, session) ?? ''))
+    if (!tasks.length) return
+    const paths = await presentedPaths(event.data.files)
     for (const task of tasks) {
+      const settlement = task.settlement
       const workspace = this.artifactWorkspace(task)
-      if (!workspace) continue
-      const candidates = await Promise.all(task.settlement.artifacts
-        .filter(artifact => (artifact.presentation?.seq ?? -1) < event.seq)
-        .map(async artifact => ({ artifact, index: await presentedArtifactIndex(artifact, workspace, event.data.files) })))
-      const verified = new Map(candidates.filter(({ index }) => index >= 0).map(({ artifact, index }) => [artifact.deliveryId, index]))
+      if (!workspace || !settlement?.artifacts) continue
+      const candidates = await Promise.all(settlement.artifacts.map(async artifact => {
+        const index = paths.get(artifact.canonicalPath)
+        return index !== undefined && (artifact.presentation?.seq ?? -1) < event.seq
+          && await matchesWorkerArtifact(artifact, workspace) ? [artifact.deliveryId, index] as const : undefined
+      }))
+      const verified = new Map(candidates.filter(entry => entry !== undefined))
       if (!verified.size) continue
       await this.serialize(async () => {
         const current = this.taskById(task.id)
-        if (!current || current.settlement?.executionId !== task.settlement.executionId
+        if (!current || current.settlement?.executionId !== settlement.executionId
           || workspace !== this.artifactWorkspace(current) || !notices.has(this.currentArtifactNotice(current, session) ?? '')) return
         const conv = this.conversationById(current.conversationId)
-        const core = requireInteractionCore(this.hostCtx)
-        if (!core.confirmDelivery) return
         const next = current.settlement.artifacts.map(artifact => {
           const fileIndex = verified.get(artifact.deliveryId)
           if (fileIndex === undefined || conv?.childSessionId !== artifact.sourceSessionId
             || (artifact.presentation?.seq ?? -1) >= event.seq) return artifact
           const presentation = { sessionId, callId: event.data.callId, fileIndex, seq: event.seq }
           const artifactId = createHash('sha256').update(JSON.stringify([
-            task.id, task.settlement.executionId, artifact.path, artifact.sha256,
+            task.id, settlement.executionId, artifact.path, artifact.sha256,
           ])).digest('hex')
           return core.confirmDelivery!(artifact.sourceSessionId, artifact.deliveryId, {
             presentationSessionId: sessionId, callId: presentation.callId, fileIndex, artifactId,

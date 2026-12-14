@@ -21,7 +21,7 @@ import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { WorkerExecutions } from '../src/workers/execution.ts'
-import { cleanLegacyGuidance } from '../src/workers/prompt-policy.ts'
+import { installSkillHistoryPolicy } from '../src/workers/common-policy.ts'
 import type { ModuleDocument } from '../src/workers/modules.ts'
 
 const cleanup: Array<() => Promise<void>> = []
@@ -392,7 +392,7 @@ it('恢复旧轮次后，手工请求清除已停用的专项提示词并保留�
       content: [{ type: 'text', text: sections.map(section => section.text).join('\n') }],
     }), { surfaceOp: 'append' })
   }
-  cleanLegacyGuidance(f.agent)
+  installSkillHistoryPolicy(f.ctx, f.agent, undefined, off => cleanup.push(async () => { await off() }))
   const signal = AbortSignal.timeout(5000)
   await f.agent.ctx.waterfall('agent/pre-step', {
     agent: f.agent, turn: 2, step: 1, signal, messages: [], modelSelection: { provider: 'test', model: 'test' },

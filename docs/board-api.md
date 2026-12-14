@@ -1,4 +1,4 @@
-# dsh-orchestrator 任务看板数据接口（v0.3.25-alpha.22）
+# dsh-orchestrator 任务看板数据接口（0.4.1 Alpha）
 
 > 面向下游（移动端 App）开发者。本文档描述 DSH Orchestrator 插件在 DSH Web（默认 `http://127.0.0.1:3080`）中暴露的任务看板数据结构、状态定义、同步机制与展示建议。
 
@@ -30,8 +30,8 @@
 |---|---|
 | 远程方法 | `orchestrator/setScheduleStatus` |
 | 请求 | `{ "scheduleId": "sch_<uuid>", "status": "pending" \| "done" }` |
-| 响应 | `{ "ok": true }`；scheduleId 不存在时抛错 |
-| 说明 | 目标状态只接受 pending / done；done 写 `completedBy: "user"`，pending 清除 completedBy。RPC 不检查原状态；Web 对 cancelled 禁用勾选，App 应遵循相同规则，不可请求设置 cancelled |
+| 响应 | `{ "ok": true }`。日程不存在或已作废时返回错误 |
+| 说明 | 目标状态只接受 pending / done。done 写 `completedBy: "user"`，pending 清除 completedBy。已作废日程应禁用勾选 |
 
 作答和媒体由 Core 的 `dshInteraction` 远程服务提供。以 `Conversation.childSessionId` 与 `Task.pendingRequests[].requestId` 订阅共享请求，提交时携带当前 `revision`。Core 仲裁首份有效答复，关闭视图不会取消等待。
 
@@ -109,7 +109,7 @@ Task 是子会话内的一条工作记录（一次 dispatch 或改单）。
 | startedAt | string(ISO 8601)? | 派发被接收后的任务启动时间 |
 | endedAt | string(ISO 8601)? | completed/failed/interrupted 的结束时间；input_required 等待期间不设置 |
 
-Host 配对原生 `schedule_create` 的调用与结果并更新 `scheduleIds`。派发使用绑定 Task，定时来源只在可以唯一定位时建立关联。原生定时轮次在 Worker 会话独立执行。
+Host 从 RC1 的 `tools/result` 读取 `schedule_create` 的结构化结果，校验根调用后更新 `scheduleIds`。派发使用绑定 Task，定时来源可唯一定位时建立关联。原生定时轮次在 Worker 会话独立执行。
 
 `requestedModel` / `responseModel` 是 Host 生成的只读元数据，**不属于任何 `task_*` 工具的输入字段**。看板模型来源按以下规则计算，下游建议复用同一规则：
 
@@ -257,4 +257,4 @@ App 渲染建议：列表 + 勾（completed）/ 转（in_progress）/ 空（pend
 
 专用 Worker 的制品工具可在有效的受管调用中使用 `ctx.orchestrator.registerWorkerArtifactDelivery(exec, { path, deliveryId })`。`path` 使用 Worker 工作区相对路径，`deliveryId` 使用 Core 中同一动作的 ID。登记回执含任务 ID、派发代次、源会话、调用和根调用 ID，以及真实路径和 SHA-256。工具成功且制品出现在 `task_completed.artifacts` 后，登记随任务结算持久化。
 
-Lead 在对应结果通知的轮次调用原生 `present` 后，Orchestrator 核对会话、产物归属和文件摘要，再用 Core 的 `confirmDelivery(sourceSessionId, deliveryId, { presentationSessionId, callId, fileIndex })` 关联文件卡。同一轮再次呈现相同制品时采用更新的实际坐标，保留原动作。
+Lead 在对应结果通知的轮次调用原生 `present` 后，Orchestrator 读取 `deliverables/presented`，校验通知、当前工作区归属和文件摘要，再用 Core 的 `confirmDelivery(sourceSessionId, deliveryId, { presentationSessionId, callId, fileIndex, artifactId })` 关联文件卡。相同制品再次呈现时采用更新的实际坐标，保留同一动作。
