@@ -32,7 +32,7 @@ container exec dsh-orchestrator-dev /usr/local/bin/dsh plugin --profile web add 
 
 ## 验证与回滚
 
-- 登录 3080 并核对运行版本。隔离 Web 验收覆盖任务派发、双端问答、模块保存和 PPT 代交付回执。
-- RC1 会拒绝加载原 profile 的 `dsh-web-search-cn@0.2.0`。它仍在 profile 的依赖和配置中。
+- 登录 3080 后检查 `/api/agentPresets/list` 能读到健康的 `may-orchestrator-lead` 和 `may-orchestrator-worker`，再打开一条已有主控会话核对任务看板。Web 登录成功只验证页面可访问。隔离 Web 验收覆盖任务派发、双端问答、模块保存和 PPT 代交付回执。
+- 如果弹出 `Unknown agent preset: may-orchestrator-lead`，先查 `/root/.dsh/logs/web.log` 中的 `may-dsh-orchestrator` 宿主加载诊断。若 `AgentToolRegistry` 导入失败，检查 Web profile 的 `node_modules/@deepseek-ai` 是否仍有链接指向旧 CLI 的 `/opt/dsh-0.2.2-rc.1`。把这些旧链接移入私有备份目录后重启，让插件使用当前宿主依赖。
 - 本次切换前的快照位于 `/root/.dsh/.dsh-030-rc1-rollback.ghuiXH`，包含 `profiles/web`、`sessions`、`storages` 和原 CLI 路径。旧 CLI 保留在 `/opt/dsh-0.2.2-rc.1/bin/dsh`。
 - 回滚前备份现状并停止 Web，恢复成组的 CLI、profile 和数据后启动并验证。恢复数据会回到备份时点。
