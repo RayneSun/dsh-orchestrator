@@ -39,7 +39,7 @@ const scheduleReminderTimeSchema = z.string().trim().transform((value, ctx) => {
 })
 
 /** 相对路径：拒绝绝对路径、盘符与 .. 逃逸（日程附件与任务产物共用）。 */
-const relativePathSchema = z.string().trim().min(1).max(500).refine(
+export const relativePathSchema = z.string().trim().min(1).max(500).refine(
   (value) => {
     if (value.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(value)) return false
     return !value.split(/[\\/]/).includes('..')
@@ -251,6 +251,20 @@ const uiRefSchema = z.templateLiteral(['ui_', z.string()]).refine(
 )
 export type UiRef = z.infer<typeof uiRefSchema>
 
+const artifactDeliverySchema = z.strictObject({
+  path: relativePathSchema,
+  deliveryId: trimmed.max(180),
+  callId: trimmed,
+  rootCallId: trimmed,
+  sourceSessionId: trimmed,
+  canonicalPath: trimmed,
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  presentation: z.strictObject({
+    sessionId: trimmed, callId: trimmed, fileIndex: z.number().int().nonnegative(), seq: z.number().int().nonnegative(),
+  }).optional(),
+})
+export type ArtifactDelivery = z.infer<typeof artifactDeliverySchema>
+
 const baseTaskSchema = z.object({
   id: trimmed,
   parentSessionId: trimmed,
@@ -275,6 +289,7 @@ const baseTaskSchema = z.object({
     executionId: trimmed,
     fingerprint: trimmed,
     conversationRevision: z.number().int().nonnegative(),
+    artifacts: z.array(artifactDeliverySchema).optional(),
   }).strict().optional(),
   artifacts: z.array(relativePathSchema).optional(),
   card: z.record(z.string(), z.unknown()).optional(), // 历史只读卡片

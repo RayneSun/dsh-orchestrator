@@ -1,20 +1,18 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createSystemMessage, type ContextFormed } from '@deepseek-ai/dsh-llm'
-import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { commonWorkerCoreTools, commonWorkerToolNames } from '../capabilities.ts'
-import { capabilityModulesChanged, type ModuleTarget } from './modules.ts'
-import { moduleContextName, skillLookup } from './module-context.ts'
+import { commonWorkerToolNames } from '../capabilities.ts'
+import type { ModuleTarget } from './modules.ts'
+import { skillLookup } from './module-context.ts'
 import type { SkillRegistry } from './skills.ts'
 import { isWorkerReportTool } from './tools.ts'
 
-const ownCoreTools = new Set<string>(commonWorkerCoreTools)
 const defaultTools = new Set(commonWorkerToolNames)
 const contexts = new Set([
   'working-directory:current', 'sandbox:policy', 'approval:policy', 'subagent:delegation',
-  'orchestrator:managed-worker-tools', moduleContextName,
+  'orchestrator:roster',
 ])
 const retiredSkillText = '该 Skill 在当前预设中已不可用。'
 
@@ -36,48 +34,9 @@ export function installCommonWorkerPolicy(host: Context, agent: Agent, allowlist
   const scoped = agent.ctx
   const tools = scoped.tools
   const approvesContext = (name: string) => contexts.has(name)
-  let release: (() => unknown) | undefined
-  let signature = ''
-  let refreshing = false
-  const refresh = () => {
-    if (refreshing) return
-    const known = tools.definitions(scopeParentOf(agent))
-    const allowed = allowlist().tools
-    const allow = known.map(tool => tool.name).filter(name => !ownCoreTools.has(name) && allowed.has(name))
-    const next = allow.sort().join(',')
-    if (release && next === signature) return
-    refreshing = true
-    try {
-      const replacement = tools.restrict({ allow })
-      release?.()
-      release = replacement
-      signature = next
-    } finally { refreshing = false }
-  }
-  refresh()
-  const offTools = host.on('tools/change', refresh)
-  keep(() => { offTools(); release?.() })
-  keep(host.on('loader/volatile-update', paths => {
-    if (capabilityModulesChanged(paths)) refresh()
-  }))
-  keep(host.on('orchestrator/bundle-modules-changed', refresh))
-
   keep(tools.guard(exec => exec.agent === agent
-    && !permitsCommonWorkerTool(allowlist(), exec.name, tools.get(exec.name, agent, exec.toolSet))
+    && !permitsCommonWorkerTool(allowlist(), exec.name, exec.definition)
     ? '此工具不在通用执行的白名单中' : undefined))
-
-  // RC1 在 refreshContext 时会重新加入所有 required context，先在当前作用域遮蔽外部段。
-  const shadowed = new Set<string>()
-  keep(scoped.on('system-prompt/assemble', async (_assembly, { scope }, next) => {
-    const current = await next()
-    if (scope !== agent) return current
-    for (const section of current.contexts) {
-      if (approvesContext(section.name) || shadowed.has(section.name)) continue
-      keep(scoped.systemPrompt.context({ name: section.name, order: 0, text: '' }))
-      shadowed.add(section.name)
-    }
-    return { ...current, contexts: current.contexts.filter(section => approvesContext(section.name)) }
-  }, { prepend: true }))
 
   installSkillHistoryPolicy(host, agent, registry, keep, approvesContext)
 }

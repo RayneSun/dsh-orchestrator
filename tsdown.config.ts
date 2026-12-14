@@ -14,21 +14,13 @@ const yamlBrowser = {
   name: 'yaml-browser-entry',
   resolveId: (id: string) => id === 'yaml' ? join(dirname(require.resolve('yaml/package.json')), 'browser/index.js') : null,
 }
-// FullCalendar 官方 CSS 以字符串内联，沿用客户端现有 adoptStyles 注入机制。
-const CSS_TEXT_PREFIX = '\0css-text:'
-const cssText = {
-  name: 'css-text',
-  async resolveId(id: string, importer: string | undefined) {
-    if (!id.endsWith('.css')) return null
-    const resolved = await this.resolve(id, importer, { skipSelf: true })
-    return resolved ? `${CSS_TEXT_PREFIX}${resolved.id}.js` : null
-  },
-  load(id: string) {
-    if (!id.startsWith(CSS_TEXT_PREFIX)) return null
-    const file = id.slice(CSS_TEXT_PREFIX.length, -3)
-    return { code: `export default ${JSON.stringify(readFileSync(file, 'utf8'))}`, moduleType: 'js' as const }
-  },
-}
+const stylesheets = [
+  ['orchestrator.css', require.resolve('./src/client/styles.css')],
+  ['fullcalendar/skeleton.css', require.resolve('@fullcalendar/react/skeleton.css')],
+  ['fullcalendar/indigo.css', require.resolve('@fullcalendar/react/themes/breezy/palettes/indigo.css')],
+  ['fullcalendar/breezy.css', require.resolve('@fullcalendar/react/themes/breezy/theme.css')],
+].map(([name, file]) => `${JSON.stringify(name)}: { text: () => ${JSON.stringify(readFileSync(file, 'utf8'))} }`).join(', ')
+
 // inject（cordis 服务包）与 external（前端 ModuleLoader 运行时模块表）都不内联进 client bundle。
 const clientInject = new Set<string>([...pkg.dsh.client.inject, ...pkg.dsh.client.external ?? []])
 const esm = {
@@ -84,7 +76,7 @@ export default defineConfig([
     sourcemap: false,
     clean: false,
     splitting: false,
-    plugins: [cssText, yamlBrowser],
+    plugins: [yamlBrowser],
     // DSH Web 只注入 dsh.client.inject 中的包；Zod 必须内联进 closure。
     deps: {
       neverBundle: [...clientInject, /^react($|\/)/, /^react-dom($|\/)/],
@@ -93,7 +85,7 @@ export default defineConfig([
     },
     outputOptions: {
       entryFileNames: 'client.js',
-      banner: `window.__ModuleLoader__.load({ id: ${JSON.stringify(pkg.name)}, factory: (require) => {`,
+      banner: `window.__ModuleLoader__.load({ id: ${JSON.stringify(pkg.name)}, meta: () => ({ stylesheets: { ${stylesheets} } }), factory: (require) => {`,
       intro: 'var module = { exports: {} }; var exports = module.exports;',
       footer: 'return module.exports; } });',
     },

@@ -29,6 +29,9 @@ export interface InteractionCore {
     placement: string
     card: { expanded?: { blocks: { type: string }[] } }
   }) | null
+  confirmDelivery?(sourceSessionId: string, deliveryId: string, presentation: {
+    presentationSessionId: string; callId: string; fileIndex: number; artifactId: string
+  }): boolean
   grantDisplay(sourceSessionId: string, uiRef: UiRef, targetSessionId: string): boolean
 }
 
@@ -36,7 +39,7 @@ export function requireInteractionCore(ctx: Context): InteractionCore {
   const core = ctx.get('dshMasterInteraction') as InteractionCore | undefined
   if (!core || typeof core.createRequestUserInput !== 'function'
     || typeof core.subscribe !== 'function' || typeof core.grantDisplay !== 'function') {
-    throw new Error('Orchestrator 需要 Interaction Core 0.1.8 的提问与跨会话展示授权服务')
+    throw new Error('Orchestrator 需要 @cmjt/dsh-interaction-core 0.3.0-alpha.1 的提问与跨会话展示授权服务')
   }
   return core
 }

@@ -252,3 +252,9 @@ App 渲染建议：列表 + 勾（completed）/ 转（in_progress）/ 空（pend
 ## 12. 提醒时间的执行边界
 
 `Schedule.remindAt` 是供 App 通知使用的提醒时间元数据；本插件仅校验、持久化与展示，不会据此启动到点消息。需要 Agent 到点执行并回报时，使用 DSH 原生定时任务；它与用户日程是不同机制。
+
+## 受管制品的交付动作
+
+专用 Worker 的制品工具可在有效的受管调用中使用 `ctx.orchestrator.registerWorkerArtifactDelivery(exec, { path, deliveryId })`。`path` 使用 Worker 工作区相对路径，`deliveryId` 使用 Core 中同一动作的 ID。登记回执含任务 ID、派发代次、源会话、调用和根调用 ID，以及真实路径和 SHA-256。工具成功且制品出现在 `task_completed.artifacts` 后，登记随任务结算持久化。
+
+Lead 在对应结果通知的轮次调用原生 `present` 后，Orchestrator 核对会话、产物归属和文件摘要，再用 Core 的 `confirmDelivery(sourceSessionId, deliveryId, { presentationSessionId, callId, fileIndex })` 关联文件卡。同一轮再次呈现相同制品时采用更新的实际坐标，保留原动作。

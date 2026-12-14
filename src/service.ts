@@ -4,15 +4,18 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import sz from '@deepseek-ai/schemastery'
 import { createUserMessage, type ContextFormed } from '@deepseek-ai/dsh-llm'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
-import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
+import { defineTool, type ToolDefinition, type ToolExecution, type ToolExecutionResult, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
+import type {} from '@deepseek-ai/dsh-api-settings-controller'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-session/types'
+import type {} from '@deepseek-ai/dsh-tool-present/types'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { deliveryNotice, renderWorkerCapabilities, revisionPrompt, todoProjection, todoStatusSection, workerPrompt } from './messages.ts'
 import { type ScheduleServiceLike, type SessionActivityGroup } from './host-contracts.ts'
@@ -32,16 +35,16 @@ import { commonWorkerAllowlist, installCommonWorkerPolicy, installSkillHistoryPo
 import { capabilityToolName, capabilitySkillName, capabilityModulesChanged, configuredModules, moduleTargets, type CapabilityModule, type ModuleDocument, type ModuleRole, type WorkerModules } from './workers/modules.ts'
 import { discoverBundleModules } from './workers/bundle-modules.ts'
 import { filteredModuleSkills, type SkillRegistry } from './workers/skills.ts'
-import { moduleContextName, registerModuleContext, skillLookup } from './workers/module-context.ts'
+import { registerModuleContext, skillLookup } from './workers/module-context.ts'
 import { acquireStandardScope, installStandardTools } from './workers/standard-capabilities.ts'
 import { commonWorkerCoreTools, commonWorkerToolNames } from './capabilities.ts'
 import { discardRecoveredDispatches, WorkerExecutions, type WorkerExecution } from './workers/execution.ts'
+import { inspectWorkerArtifact, noticeIdsForPresentation, presentedArtifactIndex, type Presented } from './workers/artifact-delivery.ts'
 import { normalizeCompletedDisplay } from './workers/completed-display.ts'
 import { isWorkerReportTool, registerWorkerTools, sharedJsonOutput } from './workers/tools.ts'
 import { pendingWorkerRequests, requireInteractionCore, revokeWorkerInteraction, taskStatusEvent } from './interaction.ts'
-import { retireRuntimeGuidance, watchRuntimeGuidance } from './workers/runtime-guidance.ts'
+import { capabilitySection, cleanLegacyGuidance, installPromptPolicy } from './workers/prompt-policy.ts'
 import { normalizeProgressSteps } from './progress.ts'
-import { scheduleCreateCallId, scheduleCreateResult } from './native-schedules.ts'
 import { readModelAttribution, withModelAttribution } from './model-info.ts'
 import { buildChildWorkspace } from './workspaces.ts'
 import { orchestratorDomain } from './storage.ts'
@@ -74,6 +77,7 @@ import {
   type Snapshot,
   type ScheduleRecord,
   type TaskRecord,
+  relativePathSchema,
   activeTaskStatuses,
   terminalTaskStatuses,
   type DeliveryToggles,
@@ -115,11 +119,6 @@ type DomainType = Domain<typeof orchestratorDomain>
 type DispatchProvision =
   | { ok: true; conv: ConversationRecord; task: TaskRecord }
   | { ok: false; result: unknown }
-
-interface PendingScheduleCall {
-  taskId: string
-  execution: WorkerExecution
-}
 
 /** schedule/changed 在任务创建/更新、删除、投递时都会触发，合并后再核对，避免每轮触发都全量 list。 */
 const SCHEDULE_SYNC_DEBOUNCE_MS = 500
@@ -263,16 +262,12 @@ export class OrchestratorService extends TypertRemoteService {
   private readonly todoTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly workerExecutions = new Map<string, WorkerExecutions>()
   private readonly activeScheduleIds = new Map<string, Set<string>>()
-  /** childSessionId -> callId -> 原生 schedule_create 执行归属。 */
-  private readonly pendingScheduleCalls = new Map<string, Map<string, PendingScheduleCall>>()
   private bundledModules: CapabilityModule[] = []
   private bundleRefresh?: Promise<void>
   private cachedModules?: {
     documents?: ModuleDocument[]; legacy?: WorkerModules; bundled: CapabilityModule[]
     modules: ReturnType<typeof configuredModules>; worker: ReturnType<typeof commonWorkerAllowlist>
   }
-  /** childSessionId -> 已同步到 DSH 侧栏的标题（不含定时标记前缀），用于跳过无谓 rename。 */
-  private readonly syncedTitles = new Map<string, string>()
   private scheduleSyncTimer: ReturnType<typeof setTimeout> | undefined
   private recoveryTimer: ReturnType<typeof setInterval> | undefined
 
@@ -298,9 +293,32 @@ export class OrchestratorService extends TypertRemoteService {
     return conversation?.activeTaskId === execution.origin.taskId ? conversation.workspaceDir : undefined
   }
 
-  admitsWorkerReport(agent: Agent, name: string, toolSet: ToolRunContext['toolSet']): boolean {
-    return toolSet !== undefined && Boolean(this.workerExecutions.get(agent.session.id)?.active()?.origin.taskId)
-      && isWorkerReportTool(agent.ctx.tools.get(name, agent, toolSet))
+  async registerWorkerArtifactDelivery(exec: ToolRunContext, input: { path: string; deliveryId: string }) {
+    if (!exec.agent) throw new Error('交付登记必须来自受管 Worker 工具调用')
+    const sourceSessionId = String(exec.agent.session.id)
+    const tracker = this.workerExecutions.get(sourceSessionId)
+    const execution = tracker?.fromTool(exec)
+    const conv = this.conversationByChild(sourceSessionId)
+    if (!execution?.artifacts || !conv?.workspaceDir || !conv.activeTaskId
+      || conv.activeTaskId !== execution.origin.taskId || execution.interactionsClosed) throw new Error('本轮任务无法登记交付')
+    const { deliveryId } = input
+    if (typeof deliveryId !== 'string' || !deliveryId || deliveryId.length > 180 || deliveryId.trim() !== deliveryId) {
+      throw new Error('交付 ID 无效')
+    }
+    const path = relativePathSchema.parse(input.path)
+    const identity = await inspectWorkerArtifact(conv.workspaceDir, path, exec.signal)
+    this.requireWorkerExecution(sourceSessionId, execution, exec.signal)
+    if (execution.interactionsClosed) throw new Error('本轮任务已经结算')
+    const artifact = { ...identity, path, deliveryId, sourceSessionId, callId: exec.callId, rootCallId: exec.rootCallId }
+    const previous = execution.artifacts.get(deliveryId)
+    if (previous && JSON.stringify(previous.artifact) !== JSON.stringify(artifact)) throw new Error('交付 ID 已绑定到其他制品')
+    if (!previous) execution.artifacts.set(deliveryId, { artifact, succeeded: false })
+    return { taskId: conv.activeTaskId, executionId: execution.id, ...artifact }
+  }
+
+  admitsWorkerReport(agent: Agent, name: string, definition: ToolDefinition | undefined): boolean {
+    return Boolean(this.workerExecutions.get(agent.session.id)?.active()?.origin.taskId)
+      && definition?.name === name && isWorkerReportTool(definition)
   }
 
   /** 从 volatile 引用实时解析投递开关（设置页改动立即反映到下一次判定）。 */
@@ -359,6 +377,14 @@ export class OrchestratorService extends TypertRemoteService {
         const offDisposed = this.hostCtx.on('agent/disposed', ({ agent }) => {
           void this.resetInstalled(String(agent.session.id))
         })
+        const offPresentation = this.hostCtx.on('session/event', (session, event) => {
+          if (event.type !== 'deliverables/presented') return
+          const boundary = this.hostCtx.agents.turnBoundaryOf(session)
+          if (boundary.lastTurn !== event.data.turn || boundary.openTurnStartSeq === null) return
+          void this.confirmWorkerPresentation(session, event, boundary.openTurnStartSeq).catch(error => {
+            this.hostCtx.logger.warn(`orchestrator: artifact presentation failed: ${String(error)}`)
+          })
+        })
         const offReload = this.hostCtx.on('app-boot/config-reload', () => { void this.refreshBundleModules(true) })
         // 定时任务标记：schedule 服务每次提交变更（创建/更新/删除/投递）后广播，防抖后全量核对。
         const offScheduleChanged = (this.hostCtx.on as (name: string, listener: () => void) => () => void)
@@ -379,6 +405,7 @@ export class OrchestratorService extends TypertRemoteService {
           offCreated()
           offDisposed()
           offReload()
+          offPresentation()
           offScheduleChanged()
           offActivity()
           if (this.scheduleSyncTimer) clearTimeout(this.scheduleSyncTimer)
@@ -600,8 +627,11 @@ export class OrchestratorService extends TypertRemoteService {
     return this.moduleConfig().worker
   }
 
-  admitsCommonWorkerTool(tool: ToolDefinition): boolean {
-    return permitsCommonWorkerTool(this.workerAllowlist(), tool.name, tool)
+  admitsPresetTool(role: ModuleRole, tool: ToolDefinition): boolean {
+    if (role === 'worker') return permitsCommonWorkerTool(this.workerAllowlist(), tool.name, tool)
+    return ['orchestrator_dispatch', 'orchestrator_get', 'request_user_input', ...leadToolAllowList()].includes(tool.name)
+      || moduleTargets(this.moduleConfig().modules, 'lead').some(target =>
+        target.tools.includes(tool.name) || tool.name === 'skill' && target.skills.length > 0)
   }
 
   async checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult> {
@@ -612,11 +642,11 @@ export class OrchestratorService extends TypertRemoteService {
     await this.ready
     const worker = target === 'worker'
     await using scope = await this.hostCtx.agentPresets.acquireScope(worker ? WORKER_PRESET : LEAD_PRESET)
-    const available = new Set<string>(worker ? [...commonWorkerCoreTools, ...registry.definitions(scope.key).map(tool => tool.name)] : leadToolAllowList())
+    const available = new Set<string>(worker ? [...commonWorkerCoreTools, ...registry.getAll(scope.key).map(tool => tool.name)] : leadToolAllowList())
     const candidates = [...new Set(tools)].filter(name => !available.has(name))
     if (!candidates.length) return { missing: [] }
     await using standard = await acquireStandardScope(this.hostCtx)
-    return { missing: candidates.filter(name => worker && commonWorkerToolNames.includes(name) || !standard || !registry.executable(name, standard.key)) }
+    return { missing: candidates.filter(name => worker && commonWorkerToolNames.includes(name) || !standard || !registry.get(name, standard.key)) }
   }
 
   async capabilityCatalog(request: CapabilityCatalogRequest): Promise<CapabilityCatalog> {
@@ -631,8 +661,8 @@ export class OrchestratorService extends TypertRemoteService {
     const lookup = { scope: standard.key }
     const snapshot = await skills?.snapshot(lookup)
     return {
-      tools: (tools?.definitions(standard.key) ?? []).map(tool => tool.name)
-        .filter(name => capabilityToolName.test(name) && tools?.executable(name, standard.key)).sort(),
+      tools: (tools?.getAll(standard.key) ?? []).map(tool => tool.name)
+        .filter(name => capabilityToolName.test(name)).sort(),
       skills: (snapshot?.skills ?? []).filter(skill => skill.invocation.modelInvocable).map(skill => skill.name).sort(),
       modules,
     }
@@ -640,7 +670,7 @@ export class OrchestratorService extends TypertRemoteService {
 
   workerSkills() {
     const core = requireInteractionCore(this.hostCtx)
-    return this.moduleSkills(() => this.workerAllowlist().skills, { ...core.genui, provider: 'dsh-interaction-core' })
+    return this.moduleSkills(() => this.workerAllowlist().skills, { ...core.genui, provider: '@cmjt/dsh-interaction-core' })
   }
 
   private moduleSkills(names: () => ReadonlySet<string>, builtin?: Parameters<typeof filteredModuleSkills>[3]) {
@@ -663,12 +693,12 @@ export class OrchestratorService extends TypertRemoteService {
       if (!tools) return []
       await using scope = await this.hostCtx.agentPresets.acquireScope(WORKER_PRESET)
       const visible = new Set<string>(commonWorkerCoreTools)
-      for (const { name } of tools.definitions(scope.key)) visible.add(name)
+      for (const { name } of tools.getAll(scope.key)) visible.add(name)
       const missing = new Set(candidates.flatMap(({ target }) => target.tools)
         .filter(name => !visible.has(name) && !commonWorkerToolNames.includes(name)))
       await using standard = missing.size ? await acquireStandardScope(this.hostCtx) : undefined
       if (standard) for (const name of missing) {
-        if (tools.executable(name, standard.key)) visible.add(name)
+        if (tools.get(name, standard.key)) visible.add(name)
       }
       const skills = visible.has('skill') && candidates.some(({ target }) => target.skills.length)
         ? await this.workerSkills().list({ scope: scope.key }) : []
@@ -692,7 +722,7 @@ export class OrchestratorService extends TypertRemoteService {
         if (this.composedPreset(agent) === WORKER_PRESET) await this.configureCommonWorker(agent)
         else {
           if (this.isWorkerPreset(agent)) this.registerWorkerGenui(agent)
-          watchRuntimeGuidance(agent, moduleContextName, () => '', dispose => this.keep(agent, dispose))
+          this.keep(agent, cleanLegacyGuidance(agent))
         }
       }
       finally { await teardown }
@@ -723,36 +753,19 @@ export class OrchestratorService extends TypertRemoteService {
     this.keep(agent, lockdown)
     const isCurrent = () => this.isLead(agent) && this.installed.get(key)?.includes(lockdown) === true
     const availableWorkers = () => this.workerCatalog.available(() => this.hostCtx.agentPresets.list())
-    const capabilityContext = 'orchestrator:worker-capabilities'
-    let capabilityText = renderWorkerCapabilities([], [])
-    let previous: string | undefined
-    const refresh = async () => {
+    const keep = (dispose: () => unknown) => this.keep(agent, dispose)
+    installPromptPolicy(agent, keep)
+    keep(cleanLegacyGuidance(agent))
+    keep(scoped.systemPrompt.section({
+      name: capabilitySection, order: 609, interpolate: false, text: '',
+    }))
+    keep(scoped.on('system-prompt/assemble', async (_assembly, { scope }, next) => {
+      const assembly = await next()
+      if (scope !== agent) return assembly
       const [workers, descriptions] = await Promise.all([availableWorkers(), this.discoverWorkerModuleDescriptions()])
-      capabilityText = renderWorkerCapabilities(descriptions, workers)
-    }
-    const initial = refresh()
-    // RC1 在请求入轮前重绘已注册的运行时上下文。工具参数保持稳定，类型由实时目录校验。
-    this.keep(agent, scoped.on('agent/pre-step', async ({ agent: owner, turn, step }, next) => {
-      const decision = await next()
-      if (owner === agent && decision.kind === 'enter') {
-        await initial.catch(() => undefined)
-        await refresh()
-        if (previous !== capabilityText) {
-          previous = capabilityText
-          if (retireRuntimeGuidance(agent.session, turn, step, capabilityContext, capabilityText)) {
-            return { ...decision, startsRequestSeries: true }
-          }
-        }
-      }
-      return decision
-    }))
-    this.keep(agent, scoped.systemPrompt.context({
-      name: capabilityContext,
-      order: 609,
-      required: true,
-      text: () => capabilityText,
-      interpolate: false,
-    }))
+      return { ...assembly, sections: assembly.sections.map(section => section.name === capabilitySection
+        ? { ...section, text: renderWorkerCapabilities(descriptions, workers) } : section) }
+    }, { prepend: true }))
     this.keep(agent, scoped.systemPrompt.context({
       name: 'orchestrator:roster',
       order: 610,
@@ -760,7 +773,11 @@ export class OrchestratorService extends TypertRemoteService {
       text: () => this.renderRoster(String(agent.session.id)),
       interpolate: false,
     }))
-    for (const tool of this.leadTools(agent)) this.keep(agent, scoped.tools.register(tool, { when: () => this.isLead(agent) }))
+    const routing = new AgentToolRegistry()
+    const definitions = this.leadTools(agent)
+    for (const tool of definitions) routing.register(tool)
+    routing.set(agent, definitions.map(tool => tool.name))
+    keep(scoped.tools.include(routing))
     this.registerInputTool(agent)
     const extensions = this.installLeadModuleCapabilities(agent)
     const policy = installLeadToolPolicy(agent, message => this.hostCtx.logger.warn(message), isCurrent)
@@ -770,7 +787,7 @@ export class OrchestratorService extends TypertRemoteService {
       lockdown()
       configured = true
     } else release?.()
-    await Promise.all([teardown, initial, extensions])
+    await Promise.all([teardown, extensions])
   }
 
   private registerInputTool(agent: Agent): void {
@@ -791,6 +808,8 @@ export class OrchestratorService extends TypertRemoteService {
     const core = requireInteractionCore(this.hostCtx)
     this.keep(agent, agent.ctx.tools.register(core.createUi))
     const keep = (dispose: () => unknown) => this.keep(agent, dispose)
+    installPromptPolicy(agent, keep)
+    keep(cleanLegacyGuidance(agent))
     installCommonWorkerPolicy(this.hostCtx, agent, () => this.workerAllowlist(), () => this.presetSkills(agent), keep)
     registerModuleContext(this.hostCtx, agent, () => moduleTargets(this.moduleConfig().modules, 'worker'),
       () => this.presetSkills(agent), keep)
@@ -826,9 +845,7 @@ export class OrchestratorService extends TypertRemoteService {
     })
     const refresh = () => {
       if (names().size && !release) {
-        release = scoped.tools.register(tool, { when: async ({ signal }) =>
-          this.isLead(agent) && (await skills.snapshot(skillLookup(this.hostCtx, agent, signal))).skills.some(skill => skill.invocation.modelInvocable),
-        })
+        release = scoped.tools.register(tool)
       } else if (!names().size && release) {
         release()
         release = undefined
@@ -855,7 +872,6 @@ export class OrchestratorService extends TypertRemoteService {
       const assembly = await next()
       return scope === agent ? { ...assembly, contexts: assembly.contexts.filter(section => section.name !== name) } : assembly
     }, { prepend: true }))
-    watchRuntimeGuidance(agent, name, () => '', keep)
     // An isolated skill registry owns both discovery and loading for its preset.
     const core = requireInteractionCore(this.hostCtx)
     if (this.presetSkills(agent)) return
@@ -881,7 +897,7 @@ export class OrchestratorService extends TypertRemoteService {
     let release: (() => unknown) | undefined
     const refresh = () => {
       if (updating) return
-      const names = [...new Set(this.hostCtx.get('tools')!.schemas().map(schema => schema.name))]
+      const names = [...new Set(this.hostCtx.get('tools')!.getAll().map(schema => schema.name))]
       const deny = select(names)
       const next = JSON.stringify(deny.sort())
       if (next === signature) return
@@ -943,6 +959,7 @@ export class OrchestratorService extends TypertRemoteService {
       }
       this.keep(agent, scoped.tools.guard(exec => isWorkerToolForbidden(exec.name)))
       this.registerWorkerGenui(agent)
+      this.keep(agent, cleanLegacyGuidance(agent))
     }
     const executions = new WorkerExecutions(
       rootCallId => revokeWorkerInteraction(this.hostCtx, childSessionId, rootCallId),
@@ -955,7 +972,6 @@ export class OrchestratorService extends TypertRemoteService {
     this.keep(agent, () => {
       executions.invalidate(new Error('Worker 会话已卸载'))
       this.workerExecutions.delete(childSessionId)
-      this.pendingScheduleCalls.delete(childSessionId)
     })
     this.keep(agent, scoped.on('agent/inbox/claimed', ({ agent: owner, message, turn }) => {
       if (owner === agent) executions.claim(message, turn, timestamp())
@@ -991,6 +1007,19 @@ export class OrchestratorService extends TypertRemoteService {
       try { return await next() }
       finally { executions.release(exec.token) }
     }))
+    this.keep(agent, scoped.on('tools/result', (exec, result) => {
+      if (exec.agent !== agent) return
+      const execution = executions.active()
+      for (const [id, registration] of execution?.artifacts ?? []) {
+        if (registration.artifact.callId !== exec.callId || registration.artifact.rootCallId !== exec.rootCallId) continue
+        if (result.isError) execution.artifacts.delete(id)
+        else registration.succeeded = true
+      }
+      if (exec.name !== 'schedule_create') return
+      void this.bindScheduleCreateResult(childSessionId, exec, result).catch(error => {
+        this.hostCtx.logger.warn(`orchestrator: bind schedule_create result failed: ${String(error)}`)
+      })
+    }))
     const core = requireInteractionCore(this.hostCtx)
     this.keep(agent, core.subscribe(childSessionId, () => {
       void this.syncWorkerQuestions(childSessionId, executions).catch(error => {
@@ -1000,7 +1029,7 @@ export class OrchestratorService extends TypertRemoteService {
     registerWorkerTools(agent, executions,
       (status, args, execution, exec) => this.reportFromWorker(status, args, childSessionId, execution, exec),
       (args, execution, exec) => this.todoFromWorker(args, childSessionId, execution, exec.signal),
-      dispose => this.keep(agent, dispose), binding.taskTodo === true)
+      dispose => this.keep(agent, dispose), binding.taskTodo === true, binding.type !== COMMON_WORKER)
   }
 
   private requireWorkerExecution(childSessionId: string, execution: WorkerExecution, signal?: AbortSignal): void {
@@ -1330,18 +1359,6 @@ export class OrchestratorService extends TypertRemoteService {
     return this.hostCtx.get?.('schedule') as ScheduleServiceLike | undefined
   }
 
-  /** 实时查询活动定时任务 ID；服务缺失或查询失败时返回 undefined，由调用方决定降级策略。 */
-  private async listActiveScheduleIds(childSessionId: string): Promise<Set<string> | undefined> {
-    const schedule = this.scheduleService()
-    if (!schedule) return undefined
-    try {
-      return new Set((await schedule.list({ sessionId: childSessionId })).map(item => item.id))
-    } catch (error) {
-      this.hostCtx.logger.warn(`orchestrator: schedule list failed for ${childSessionId}: ${String(error)}`)
-      return undefined
-    }
-  }
-
   private queueScheduleMarkSync(): void {
     if (this.scheduleSyncTimer) clearTimeout(this.scheduleSyncTimer)
     this.scheduleSyncTimer = setTimeout(() => {
@@ -1353,40 +1370,42 @@ export class OrchestratorService extends TypertRemoteService {
     this.scheduleSyncTimer.unref()
   }
 
-  /**
-   * 核对全部受管子会话的活动定时任务：更新看板标记（hasActiveSchedule）。
-   * 单会话 list 失败跳过该会话，不影响其余；DSH 侧栏标题不加图标前缀。
-   */
   private async syncScheduleMarks(): Promise<void> {
     const schedule = this.scheduleService()
     if (!schedule) return
-    for (const [, conv] of this.conversations().entries()) {
-      const next = await this.listActiveScheduleIds(conv.childSessionId)
-      if (next === undefined) continue
-      const previous = this.activeScheduleIds.get(conv.childSessionId)
-      this.activeScheduleIds.set(conv.childSessionId, next)
-      const changed = previous
-        ? previous.size !== next.size || [...next].some(id => !previous.has(id))
-        : next.size > 0
-      if (changed) this.emitChanged()
+    const active = new Map<string, Set<string>>()
+    for (const { id, status, target } of await schedule.catalog()) {
+      if (status !== 'active' || !target.sessionId || !['session', 'new_once'].includes(target.kind)) continue
+      const ids = active.get(target.sessionId) ?? new Set<string>()
+      ids.add(id)
+      active.set(target.sessionId, ids)
     }
+    let changed = false
+    for (const [, conv] of this.conversations().entries()) {
+      const key = conv.childSessionId
+      const next = active.get(key) ?? new Set<string>()
+      const previous = this.activeScheduleIds.get(key)
+      changed ||= previous?.size !== next.size && Boolean(previous?.size || next.size)
+        || [...next].some(id => !previous?.has(id))
+      if (next.size) this.activeScheduleIds.set(key, next)
+      else this.activeScheduleIds.delete(key)
+    }
+    if (changed) this.emitChanged()
   }
 
-  /**
-   * 子会话标题同步：DSH 侧栏标题 = 看板标题（dispatch 改主题时调用）；与上次同步值一致则跳过，
-   * rename 失败仅告警。
-   */
   private async renameWorkerSession(childSessionId: string): Promise<void> {
     const conv = this.conversationByChild(childSessionId)
     if (!conv) return
-    const desired = conv.title
-    if (this.syncedTitles.get(childSessionId) === desired) return
     try {
-      await this.withAgent(childSessionId, agent => this.hostCtx.sessionTitle.rename(agent.session, desired))
-      this.syncedTitles.set(childSessionId, desired)
+      await this.withAgent(childSessionId, ({ session }) => this.syncWorkerTitle(session, conv.title))
     } catch (error) {
       this.hostCtx.logger.warn(`orchestrator: rename worker session failed: ${String(error)}`)
     }
+  }
+
+  private syncWorkerTitle(session: Agent['session'], title: string): void {
+    const service = this.hostCtx.sessionTitle
+    if (service.get(session)?.title !== title) service.rename(session, title)
   }
 
   /** 设置项只有 provider/model 同时存在才构成有效覆盖。 */
@@ -1402,7 +1421,7 @@ export class OrchestratorService extends TypertRemoteService {
   private async modelAvailable(selection: ModelSelectionLike): Promise<boolean | undefined> {
     if (!hasExactModel(selection)) return undefined
     try {
-      const catalog = await this.hostCtx.sessionController.modelCatalog()
+      const catalog = await this.hostCtx.modelController.catalog()
       const group = catalog.groups.find(item => item.id === selection.provider)
       if (!group) return catalog.failures.some(item => item.id === selection.provider) ? undefined : false
       const model = group.models.find(item => item.id === selection.model)
@@ -1489,8 +1508,7 @@ export class OrchestratorService extends TypertRemoteService {
       }
       try {
         // 自动标题只响应真人消息（source=orchestrator 的任务注入不触发），显式命名为任务主题。
-        this.hostCtx.sessionTitle.rename(handle.agent.session, title)
-        this.syncedTitles.set(childSessionId, title)
+        this.syncWorkerTitle(handle.agent.session, title)
       } catch (titleError) {
         this.hostCtx.logger.warn(`orchestrator: rename worker session failed: ${String(titleError)}`)
       }
@@ -1581,28 +1599,12 @@ export class OrchestratorService extends TypertRemoteService {
         if (execution?.entered && execution.origin.taskId) this.queueTodoProgress(childSessionId, event.data.todos, execution)
         return
       }
-      case 'tool/call': {
-        const execution = executions.rootCall(event.data.turn, event.data.callId)
-        if (!execution || !scheduleCreateCallId(event.data)) return
-        const conv = this.conversationByChild(childSessionId)
-        const taskId = conv && this.executionTaskId(conv, execution)
-        if (!taskId) return
-        const calls = this.pendingScheduleCalls.get(childSessionId) ?? new Map<string, PendingScheduleCall>()
-        calls.set(event.data.callId, { taskId, execution })
-        this.pendingScheduleCalls.set(childSessionId, calls)
-        return
-      }
-      case 'tool/result':
-        void this.bindScheduleCreateResult(childSessionId, event.data, event.data.turn).catch(error => {
-          this.hostCtx.logger.warn(`orchestrator: bind schedule_create result failed: ${String(error)}`)
-        })
-        return
+      case 'tool/call': executions.rootCall(event.data.turn, event.data.callId); return
       case 'step/end': executions.endStep(event.data.turn); return
       case 'turn/end': {
         const execution = executions.finish(event.data.turn)
         this.queueScheduleMarkSync()
         if (!execution) return
-        this.pendingScheduleCalls.delete(childSessionId)
         if (!execution.origin.taskId) return
         const cause = execution.revoked ? 'revision' : classifyWorkerTurnEnd(event.data.reason)
         void this.settleWorkerTurn(childSessionId, cause, execution.origin.taskId, execution.model).catch(error => {
@@ -1612,18 +1614,19 @@ export class OrchestratorService extends TypertRemoteService {
     }
   }
 
-  private async bindScheduleCreateResult(childSessionId: string, data: unknown, turn: number): Promise<void> {
-    const result = scheduleCreateResult(data)
-    if (!result) return
-    const calls = this.pendingScheduleCalls.get(childSessionId)
-    const pending = calls?.get(result.callId)
-    if (!pending || pending.execution.turn !== turn) return
-    calls?.delete(result.callId)
-    const scheduleId = result.scheduleId
-    if (!scheduleId) return
+  private async bindScheduleCreateResult(childSessionId: string, exec: Pick<ToolExecution, 'callId' | 'rootCallId'>,
+    result: ToolExecutionResult): Promise<void> {
+    if (result.isError || exec.callId !== exec.rootCallId) return
+    const scheduleId = (result.value as { id?: unknown } | undefined)?.id
+    if (typeof scheduleId !== 'string' || !scheduleId.trim()) return
+    const execution = this.workerExecutions.get(childSessionId)?.active()
+    if (!execution?.entered || !execution.rootCalls.has(exec.rootCallId)) return
+    const conv = this.conversationByChild(childSessionId)
+    const taskId = conv && this.executionTaskId(conv, execution)
+    if (!taskId) return
     await this.serialize(async () => {
-      const task = this.taskById(pending.taskId)
-      if (!task || task.scheduleIds.includes(scheduleId) || pending.execution.revoked) return
+      const task = this.taskById(taskId)
+      if (!task || task.scheduleIds.includes(scheduleId) || execution.revoked) return
       await this.tasks().put(task.id, {
         ...task,
         scheduleIds: [...task.scheduleIds, scheduleId],
@@ -1717,7 +1720,14 @@ export class OrchestratorService extends TypertRemoteService {
         this.deliveryToggles(),
       )
       if (fingerprint) {
-        const task = { ...transitioned, settlement: { executionId: execution.id, fingerprint, conversationRevision: conv.revision } }
+        const artifacts = [...execution.artifacts?.values() ?? []]
+          .filter(entry => entry.succeeded && transitioned.artifacts?.includes(entry.artifact.path))
+          .map(entry => entry.artifact)
+        const task = {
+          ...transitioned,
+          settlement: { executionId: execution.id, fingerprint, conversationRevision: conv.revision,
+            ...(artifacts.length && { artifacts }) },
+        }
         await this.tasks().put(task.id, task)
         this.workerExecutions.get(childSessionId)?.closeInteractions(execution)
         await this.putPair(settleConversation(conv, task))
@@ -1816,6 +1826,58 @@ export class OrchestratorService extends TypertRemoteService {
     })
   }
 
+  private currentArtifactNotice(task: TaskRecord, session: Agent['session']): string | undefined {
+    if (task.status !== 'completed' || task.silent || task.parentSessionId !== session.id) return
+    if (task.delivery?.state === 'delivered') return task.delivery.messageId
+    const accepted = this.acceptedDeliveries.get(task.id)
+    if (task.delivery?.state === 'pending' && accepted?.session.deref() === session) return accepted.messageId
+  }
+
+  private artifactWorkspace(task: TaskRecord): string | undefined {
+    const conv = this.conversationById(task.conversationId)
+    if (conv?.lastTaskId === task.id && !conv.activeTaskId) return conv.workspaceDir
+  }
+
+  private async confirmWorkerPresentation(session: Agent['session'], event: Presented, turnStart: number): Promise<void> {
+    const sessionId = String(session.id)
+    const notices = noticeIdsForPresentation(await session.readEvents(SessionLogOffset(turnStart), SessionLogOffset(event.seq)), event)
+    if (!notices.size) return
+    const tasks = [...this.tasks().entries()].flatMap(([, task]) =>
+      task.settlement?.artifacts?.length && notices.has(this.currentArtifactNotice(task, session) ?? '') ? [task] : [])
+    for (const task of tasks) {
+      const workspace = this.artifactWorkspace(task)
+      if (!workspace) continue
+      const candidates = await Promise.all(task.settlement.artifacts
+        .filter(artifact => (artifact.presentation?.seq ?? -1) < event.seq)
+        .map(async artifact => ({ artifact, index: await presentedArtifactIndex(artifact, workspace, event.data.files) })))
+      const verified = new Map(candidates.filter(({ index }) => index >= 0).map(({ artifact, index }) => [artifact.deliveryId, index]))
+      if (!verified.size) continue
+      await this.serialize(async () => {
+        const current = this.taskById(task.id)
+        if (!current || current.settlement?.executionId !== task.settlement.executionId
+          || workspace !== this.artifactWorkspace(current) || !notices.has(this.currentArtifactNotice(current, session) ?? '')) return
+        const conv = this.conversationById(current.conversationId)
+        const core = requireInteractionCore(this.hostCtx)
+        if (!core.confirmDelivery) return
+        const next = current.settlement.artifacts.map(artifact => {
+          const fileIndex = verified.get(artifact.deliveryId)
+          if (fileIndex === undefined || conv?.childSessionId !== artifact.sourceSessionId
+            || (artifact.presentation?.seq ?? -1) >= event.seq) return artifact
+          const presentation = { sessionId, callId: event.data.callId, fileIndex, seq: event.seq }
+          const artifactId = createHash('sha256').update(JSON.stringify([
+            task.id, task.settlement.executionId, artifact.path, artifact.sha256,
+          ])).digest('hex')
+          return core.confirmDelivery!(artifact.sourceSessionId, artifact.deliveryId, {
+            presentationSessionId: sessionId, callId: presentation.callId, fileIndex, artifactId,
+          }) ? { ...artifact, presentation } : artifact
+        })
+        if (next.some((entry, index) => entry !== current.settlement.artifacts[index])) {
+          await this.tasks().put(current.id, { ...current, settlement: { ...current.settlement, artifacts: next } })
+        }
+      })
+    }
+  }
+
   private async deliverPendingTask(taskId: string): Promise<void> {
     const inFlightRevision = this.delivering.get(taskId)
     if (inFlightRevision !== undefined) {
@@ -1863,9 +1925,10 @@ export class OrchestratorService extends TypertRemoteService {
             content: [{ type: 'text', text: deliveryNotice(task, conv, this.schedulesOf(task.conversationId)) }],
             source: { kind: 'orchestrator', form: 'notice', summary: `orchestrator ${task.status}: ${task.subject}`.slice(0, 120) },
           })
-          agent.followup(message)
           delivery = { payloadKey, session: new WeakRef(agent.session), messageId: String(message.id), flushed: false }
           this.acceptedDeliveries.set(taskId, delivery)
+          try { agent.followup(message) }
+          catch (error) { this.acceptedDeliveries.delete(taskId); throw error }
         }
         if (!await this.hostCtx.sessions.flush(agent.session)) throw new Error('Session persistence did not acknowledge orchestrator delivery')
         delivery.flushed = true

@@ -35,7 +35,7 @@ function harness(options: {
       workerReasoningEffort: { get: () => options.configured?.reasoningEffort ?? '' },
     },
     hostCtx: {
-      sessionController: { modelCatalog: vi.fn(async () => options.availableCatalog ?? catalog) },
+      modelController: { catalog: vi.fn(async () => options.availableCatalog ?? catalog) },
       logger: { warn: vi.fn(), info: vi.fn() },
     },
     withAgent: async (_id: string, operation: (value: unknown) => Promise<unknown>) => operation(agent),
@@ -110,7 +110,7 @@ describe('旧 Worker 模型维护', () => {
 
   it('目录查询失败时保持旧模型，避免误切换', async () => {
     const fixture = harness({ current: { provider: 'ark', model: 'lead-current' } })
-    fixture.service.hostCtx.sessionController.modelCatalog.mockRejectedValue(new Error('offline'))
+    fixture.service.hostCtx.modelController.catalog.mockRejectedValue(new Error('offline'))
     await fixture.service.refreshWorkerModelIfUnavailable('worker', fixture.parent)
     expect(fixture.select).not.toHaveBeenCalled()
   })

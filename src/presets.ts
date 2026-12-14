@@ -41,9 +41,10 @@ export function buildPresetDefinitions(): PresetDefinition[] {
         {
           id: 'persona',
           name: '@deepseek-ai/dsh-persona',
-          config: { prefix: LEAD_PROMPT, complete: true, includeRuntimeContext: false },
+          config: { prefix: LEAD_PROMPT, includeRuntimeContext: false },
         },
         { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
+        { id: 'lead-runtime', name: '@cmjt/dsh-orchestrator/worker-runtime', config: { role: 'lead' } },
         ...leadCapabilities.map(capability => capability.plugin),
         // request_user_input 由 Orchestrator 在 Agent 作用域注册。
         compaction,
@@ -60,7 +61,7 @@ export function buildPresetDefinitions(): PresetDefinition[] {
           name: '@deepseek-ai/dsh-persona',
           // rc.2 起 persona suffix 不再支持 {{cwd}} 模板变量（严格插值，仅 provider/model）；
           // 平台 dsh-working-directory 已给每个会话注入 Current working directory，无需手写。
-          config: { prefix: WORKER_PROMPT, complete: true, includeRuntimeContext: false },
+          config: { prefix: WORKER_PROMPT, includeRuntimeContext: false },
         },
         ...basics,
         { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },

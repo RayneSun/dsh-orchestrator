@@ -39,11 +39,11 @@ vi.mock('react', async importOriginal => {
 
 function nodes(node: React.ReactNode): React.ReactElement<any>[] {
   return React.Children.toArray(node).flatMap(child => React.isValidElement<any>(child)
-    ? [child, ...nodes(child.props.children)] : [])
+    ? [child, ...nodes((child.props as { children?: React.ReactNode }).children)] : [])
 }
 function text(node: React.ReactNode): string {
   return React.Children.toArray(node).map(child => React.isValidElement<any>(child)
-    ? text(child.props.children) : String(child)).join('')
+    ? text((child.props as { children?: React.ReactNode }).children) : String(child)).join('')
 }
 function schedule(patch: Partial<ScheduleSnapshot> = {}): ScheduleSnapshot {
   return {

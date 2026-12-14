@@ -246,7 +246,7 @@ export function registerSettingsCard(ctx: any): void {
   const controller = new SettingsCardController(
     ctx.configForms.get(HOST_NAMESPACE),
     async () => {
-      const result = await ctx.remote.session.modelCatalog()
+      const result = await ctx.remote.models.catalog()
       if (!result?.ok) throw new Error(result?.error?.message ?? '模型目录请求失败')
       return result.value
     },

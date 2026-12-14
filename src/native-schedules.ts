@@ -24,34 +24,6 @@ function uniqueIds(values: unknown[]): string[] {
   return [...new Set(values.map(nonEmpty).filter((value): value is string => Boolean(value)))]
 }
 
-/** 解析原生 schedule_create 调用，返回用于配对未来 tool/result 的 callId。 */
-export function scheduleCreateCallId(data: unknown): string | undefined {
-  const value = data as { name?: unknown, callId?: unknown } | null | undefined
-  return value?.name === 'schedule_create' ? nonEmpty(value.callId) : undefined
-}
-
-/**
- * 解析 schedule_create 结果。即使失败或结果畸形也返回 callId，让调用方清理等待映射；
- * 只有成功且包含合法 id 时才返回 scheduleId。
- */
-export function scheduleCreateResult(data: unknown): { callId: string, scheduleId?: string } | undefined {
-  const message = (data as { message?: unknown } | null | undefined)?.message as {
-    toolCallId?: unknown
-    isError?: unknown
-  } | undefined
-  const callId = nonEmpty(message?.toolCallId)
-  if (!callId) return undefined
-  if (message?.isError) return { callId }
-  const text = textContent(message)
-  try {
-    const value = JSON.parse(text) as { id?: unknown }
-    const scheduleId = nonEmpty(value.id)
-    return { callId, ...scheduleId ? { scheduleId } : {} }
-  } catch {
-    return { callId }
-  }
-}
-
 /** 解析 DSH 单次/批量定时消息；source.kind=schedule 但结构不合法时返回 undefined。 */
 export function parseScheduledTurn(message: unknown, receivedAt: string): ScheduledTurnContext | undefined {
   const source = (message as { source?: { kind?: unknown } } | null | undefined)?.source

@@ -43,14 +43,15 @@ for (const forbiddenDependency of [
 for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
   if (pkg[field]?.['@cmjt/dsh-personal-memory']) fail(`${field} still declares the removed personal memory package`)
 }
-if (pkg.peerDependencies?.['dsh-interaction-core'] !== '^0.1.8' || !pkg.dsh.client.inject.includes('dsh-interaction-core')) {
-  fail('Interaction Core ^0.1.8 must be installed as a companion plugin and injected into the Web client')
+if (pkg.peerDependencies?.['@cmjt/dsh-interaction-core'] !== '^0.3.0-alpha.1' || !pkg.dsh.client.inject.includes('@cmjt/dsh-interaction-core')) {
+  fail('Interaction Core ^0.3.0-alpha.1 must be installed as a companion plugin and injected into the Web client')
 }
 
 const client = read('lib/client.js').trimStart()
 if (!client.startsWith('window.__ModuleLoader__.load({')) fail('client artifact is not a ModuleLoader closure')
 const clientId = client.match(/^window\.__ModuleLoader__\.load\(\{\s*id:\s*(["'])([^"']+)\1\s*,/)?.[2]
 if (clientId !== pkg.name) fail(`client module id must be ${pkg.name}, got ${String(clientId)}`)
+if (!client.includes('meta: () => ({ stylesheets:') || !client.includes('orchestrator.css')) fail('client needs stylesheet metadata')
 if (!client.includes('exports.apply = apply')) fail('client closure does not export apply')
 if (!client.includes('require("react")') && !client.includes("require('react')")) fail('client must receive react from ModuleLoader')
 if (/require\(["'](?:node:)?process["']\)/.test(client)) fail('client requires the Node process module')
@@ -74,7 +75,7 @@ const orchestratorRows = bundleRows.filter(([, id]) => id === 'may-dsh-orchestra
 if (orchestratorRows.length !== 1 || orchestratorRows[0][3] !== pkg.name) {
   fail(`bundle row may-dsh-orchestrator must reference ${pkg.name} exactly once`)
 }
-if (bundleRows.some(([, , , name]) => name === 'dsh-interaction-core' || name === '@changfenhuang/dsh-genui')) {
+if (bundleRows.some(([, , , name]) => name === '@cmjt/dsh-interaction-core' || name === '@changfenhuang/dsh-genui')) {
   fail('the Orchestrator bundle must leave Interaction Core activation to its companion plugin')
 }
 if (bundleRows.some(([, id, , name]) => id === 'dsh-personal-memory' || name === '@cmjt/dsh-personal-memory')) {

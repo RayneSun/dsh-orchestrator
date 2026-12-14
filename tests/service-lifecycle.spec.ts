@@ -22,7 +22,7 @@ it('创建 Worker 时先挂载预设，而不只写入 session header', async ()
     hostCtx: {
       agents: { withoutInitiator: (run: () => Promise<void>) => run(), create },
       agentPresets: { mount },
-      sessionTitle: { rename: vi.fn() },
+      sessionTitle: { get: () => undefined, rename: vi.fn() },
     },
     workerModelOptions: vi.fn(async () => ({})),
     syncedTitles: new Map(),

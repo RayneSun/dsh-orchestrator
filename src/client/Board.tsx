@@ -151,7 +151,7 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
 
   // 制品点击反馈：成功/失败都给 toast，打开失败自动降级为在文件管理器中显示。
   const [toast, setToast] = useState<string>()
-  const toastTimer = useRef<ReturnType<typeof setTimeout>>()
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const showToast = useCallback((text: string) => {
     setToast(text)
     clearTimeout(toastTimer.current)

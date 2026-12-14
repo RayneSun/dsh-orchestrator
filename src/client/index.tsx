@@ -4,7 +4,6 @@ import remoteContribution from '../remote.ts'
 import { Board } from './Board.tsx'
 import type { BoardInteractionClient } from './interaction.ts'
 import { registerSettingsCard } from './settings-card.tsx'
-import { adoptStyles } from './styles.ts'
 import { LEAD_PRESET } from '../workers/catalog.ts'
 import { BOARD_KIND, revealTaskBoard, watchTaskBoard } from './task-attention.ts'
 
@@ -119,7 +118,6 @@ function registerUi(ctx: any): void {
 }
 
 export async function apply(ctx: Context): Promise<() => Promise<void>> {
-  adoptStyles()
   const client = ctx as any
   let disposeRemote: () => Promise<void>
   try {
@@ -132,7 +130,7 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
   let settings: { dispose(): Promise<void> } | undefined
   // 设置卡片在自己的注入作用域读取模型与编排接口。
   try {
-    settings = client.inject(['remote.session', 'remote.orchestrator'], registerSettingsCard)
+    settings = client.inject(['remote.models', 'remote.orchestrator'], registerSettingsCard)
     await settings
   } catch (error) {
     console.error('orchestrator settings card mount failed', error)

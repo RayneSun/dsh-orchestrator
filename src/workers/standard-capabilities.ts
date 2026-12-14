@@ -33,7 +33,7 @@ export async function installStandardTools(host: Context, agent: Agent, names: (
     const selected = new Map<string, ToolDefinition>()
     if (standardKey) for (const name of names()) {
       if (isNative(name)) continue
-      const tool = tools.executable(name, standardKey)
+      const tool = tools.get(name, standardKey)
       if (tool && (installed.has(name) || !tools.get(name, agent))) selected.set(name, tool)
     }
     for (const [name, entry] of installed) {
@@ -44,7 +44,7 @@ export async function installStandardTools(host: Context, agent: Agent, names: (
       const current = async () => {
         const lease = await acquireStandardScope(host)
         if (lease && !disposed && names().has(name) && !isNative(name)
-          && tools.executable(name, lease.key) === source) return lease
+          && tools.get(name, lease.key) === source) return lease
         await lease?.[Symbol.asyncDispose]()
         return undefined
       }
@@ -56,10 +56,7 @@ export async function installStandardTools(host: Context, agent: Agent, names: (
           if (!lease) throw new Error('标准模式工具已不可用')
           return await source.execute(args, exec)
         },
-      }, { when: async () => {
-        await using lease = await current()
-        return !!lease
-      } })
+      })
       installed.set(name, { source, dispose })
     }
   }

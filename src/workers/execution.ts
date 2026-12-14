@@ -2,6 +2,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDispatchExecution, ToolExecution } from '@deepseek-ai/dsh-tools'
 import { parseScheduledTurn, type ScheduledTurnContext } from '../native-schedules.ts'
+import type { ArtifactDelivery } from '../types.ts'
 import type { ModelAttribution } from '../model-info.ts'
 
 type Origin = { taskId: string; schedule?: never } | { taskId?: never; schedule: ScheduledTurnContext }
@@ -12,6 +13,7 @@ export interface WorkerExecution {
   readonly messageId: string
   readonly origin: Origin
   readonly rootCalls: Set<string>
+  readonly artifacts?: Map<string, { artifact: ArtifactDelivery; succeeded: boolean }>
   readonly controller: AbortController
   entered: boolean
   revoked: boolean
@@ -36,11 +38,21 @@ export class WorkerExecutions {
   private openTurn?: number
   private lastTurn = 0
   private execution?: WorkerExecution
+  private managedTools?: (active: boolean) => void
 
   constructor(
     private readonly revokeInteraction?: (rootCallId: string) => void,
     private readonly removePending?: (messageId: UserMessage['id']) => void,
   ) {}
+
+  trackManagedTools(update: (active: boolean) => void): () => void {
+    this.managedTools = update
+    update(Boolean(this.active()?.origin.taskId))
+    return () => {
+      this.managedTools = undefined
+      update(false)
+    }
+  }
 
   enqueue(messageId: UserMessage['id'], taskId: string): void {
     this.queued.set(messageId, taskId)
@@ -68,8 +80,10 @@ export class WorkerExecutions {
     } else return
     this.execution = {
       id: crypto.randomUUID(), turn, messageId: message.id, origin, rootCalls: new Set(), controller: new AbortController(),
+      ...(taskId && { artifacts: new Map() }),
       entered: false, revoked: false, interactionsClosed: false,
     }
+    this.managedTools?.(Boolean(taskId))
   }
 
   enter(messageId: string): void {
@@ -140,6 +154,7 @@ export class WorkerExecutions {
       execution.revoked = true
       execution.controller.abort(reason)
       this.closeInteractions(execution)
+      this.managedTools?.(false)
       return execution
     }
   }
@@ -154,6 +169,7 @@ export class WorkerExecutions {
   private close(): void {
     this.execution?.controller.abort(new Error('子会话轮次已结束，停止等待用户作答'))
     this.execution = undefined
+    this.managedTools?.(false)
     this.openTurn = undefined
     this.stepCalls.clear()
     this.calls.clear()

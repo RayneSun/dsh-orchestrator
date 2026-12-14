@@ -1,5 +1,5 @@
 import {
-  capabilityModuleSchema, configuredModules, moduleRoles, moduleYaml,
+  capabilityModuleSchema, configuredModules, migrateModuleDocuments, moduleRoles, moduleYaml,
   type CapabilityModule, type ConfiguredModule, type ModuleDocument, type ModuleRole, type WorkerModules,
 } from '../workers/modules.ts'
 
@@ -53,7 +53,7 @@ export function applyModuleEdit(config: ModuleConfig | undefined, { previous, ne
   if (next && modules.some(({ module }, row) => row !== index && module.name === next.module.name)) {
     throw new Error(`模块名称重复：${next.module.name}`)
   }
-  const documents = [...(config?.capabilityModules ?? modules.map(moduleDocument))]
+  const documents = config?.capabilityModules ? migrateModuleDocuments(config.capabilityModules) : modules.map(moduleDocument)
   if (next && index < 0) documents.push(moduleDocument(next))
   else if (next) documents[index] = moduleDocument(next)
   else documents.splice(index, 1)

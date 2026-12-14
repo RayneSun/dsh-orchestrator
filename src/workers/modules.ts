@@ -5,6 +5,7 @@ import { workerForbiddenPatterns, workerQuestionPatterns } from '../worker-polic
 export const moduleRoles = ['lead', 'worker'] as const
 export type ModuleRole = typeof moduleRoles[number]
 export const capabilityModulesKey = 'capabilityModules'
+const corePackage = '@cmjt/dsh-interaction-core'
 
 const reservedToolPrefixes = ['task', ...workerForbiddenPatterns, ...workerQuestionPatterns]
 export const capabilityToolName = new RegExp(`^(?!(?:${reservedToolPrefixes.join('|')})(?:_|$))(?!run_code$)[a-zA-Z0-9_-]+$`)
@@ -61,6 +62,16 @@ export function moduleYaml(module: CapabilityModule): string {
   return stringify(module, { lineWidth: 0 })
 }
 
+export function migrateModuleDocuments(documents: readonly ModuleDocument[]): ModuleDocument[] {
+  const entries = documents.map(document => ({ document, module: parseModuleYaml(document.yaml) }))
+  const hasScopedCore = entries.some(({ module }) => module.name === corePackage)
+  return entries.flatMap(({ document, module }) => {
+    if (document.source !== 'bundle' || module.name !== 'dsh-interaction-core') return [document]
+    if (hasScopedCore) return []
+    return [{ ...document, yaml: moduleYaml({ ...module, name: corePackage }) }]
+  })
+}
+
 export function configuredModules(documents: readonly ModuleDocument[] | null | undefined, legacy: WorkerModules = {}): ConfiguredModule[] {
   if (!documents) return Object.entries(legacy).map(([name, module]) => ({
     module: {
@@ -70,7 +81,7 @@ export function configuredModules(documents: readonly ModuleDocument[] | null | 
     enabled: module.enabled ? ['worker'] : [],
   }))
   const names = new Set<string>()
-  return documents.map(({ yaml, enabled, source }) => {
+  return migrateModuleDocuments(documents).map(({ yaml, enabled, source }) => {
     const module = parseModuleYaml(yaml)
     if (names.has(module.name)) throw new Error(`模块名称重复：${module.name}`)
     names.add(module.name)
