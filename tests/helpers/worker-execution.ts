@@ -39,7 +39,7 @@ export function workerExecutionFixture(service: any, childSessionId = 'worker') 
       case 'reportFromWorker': return report(args[0], args[1], args[3])
       case 'todoFromWorker': return service.todoFromWorker(args[0], childSessionId, tracker.active())
       case 'onWorkerSessionEvent': return event(args[1].type, args[1].data)
-      case 'bindScheduleCreateResult': return service.bindScheduleCreateResult(childSessionId, args[0], turn)
+      case 'bindScheduleCreateResult': return service.bindScheduleCreateResult(childSessionId, args[0].exec, args[0].result)
       default: return service[method](...args)
     }
   }

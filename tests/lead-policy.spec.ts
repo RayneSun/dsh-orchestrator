@@ -30,8 +30,8 @@ describe('Lead roster 提示词', () => {
       },
     })
     const agent = { options: {}, session: { id: 'lead', header: {} }, ctx: {
-      tools: { register: () => () => {}, restrict: () => () => {} },
-      systemPrompt: { context: (section: { name: string, text: () => string, interpolate?: boolean }) => {
+      tools: { include: () => () => {}, register: () => () => {}, restrict: () => () => {} },
+      systemPrompt: { section: () => () => {}, context: (section: { name: string, text: () => string, interpolate?: boolean }) => {
         sections.set(section.name, section)
         return () => {}
       } },
@@ -42,7 +42,7 @@ describe('Lead roster 提示词', () => {
     const roster = sections.get('orchestrator:roster')!
     const rendered = renderContextSnapshot({
       sections: [],
-      contexts: [{ name: roster.name, text: roster.text(), interpolate: roster.interpolate }], tools: [], variables: {},
+      contexts: [{ name: roster.name, text: roster.text(), interpolate: roster.interpolate }], tools: [], variables: {}, systemUpdates: () => [],
     })
     expect(rendered).toContain('结果 {{ }} 与 {{unknown}}')
     expect(rendered).toContain('需求 {{ }}')
@@ -72,8 +72,8 @@ targets:
           key: id === WORKER_PRESET ? common : standard, [Symbol.asyncDispose]: async () => {},
         }) },
         get: (name: string) => name === 'tools' ? {
-          definitions: () => [{ name: 'skill' }],
-          executable: (tool: string, key: object) => key === standard && source.has(tool),
+          getAll: () => [{ name: 'skill' }],
+          get: (tool: string, key: object) => key === standard && source.has(tool),
         } : name === 'dshMasterInteraction' ? core : undefined,
         logger: { warn: vi.fn() },
       },

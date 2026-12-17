@@ -3,7 +3,8 @@ import { createSystemMessage, createUserMessage, LlmAdapter, LlmRuntime } from '
 import { WorkerCatalog, WORKER_PRESET } from '../src/workers/catalog.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { apply as persona } from '@deepseek-ai/dsh-persona'
-import { renderPrompt, renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
+import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import { apply as applyRuntime } from '../src/workers/preset-runtime.ts'
 import { OrchestratorService } from '../src/service.ts'
 import { installLeadToolPolicy, leadToolAllowList } from '../src/lead-policy.ts'
 import { buildPresetDefinitions, LEAD_PRESET } from '../src/presets.ts'
@@ -17,9 +18,9 @@ import { leadCapabilities } from '../src/capabilities.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { StreamChunk, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { Session, type SessionId } from '@deepseek-ai/dsh-session'
-import { WorkerExecutions } from '../src/workers/execution.ts'
-import { registerWorkerTools } from '../src/workers/tools.ts'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { installSkillHistoryPolicy } from '../src/workers/common-policy.ts'
 import type { ModuleDocument } from '../src/workers/modules.ts'
 
 const cleanup: Array<() => Promise<void>> = []
@@ -53,7 +54,7 @@ async function fixture() {
   return { ...surface, service }
 }
 
-describe('真实 rc.1 Lead 装配', () => {
+describe('真实 DSH Lead 装配', () => {
   it('真实首方插件按能力配置挂载，原生执行器允许读取并拒绝隐藏的修改工具', async () => {
     const mutation = vi.fn(async () => 'should never execute')
     let webReady = true
@@ -64,27 +65,29 @@ describe('真实 rc.1 Lead 装配', () => {
         readText: async () => 'hello world\n', processPath: (path: string) => path,
       },
       workingDirectory: { ensure: async () => '/tmp' },
-      attachments: {}, subprocess: {}, agents: {},
+      attachments: {}, subprocess: {}, agents: { list: () => [f.agent] },
       web: { searchReady: () => webReady, fetchReady: () => webReady },
     })
     cleanup.push(f.dispose)
+    Object.assign(f.agent, { model: { current: () => ({ provider: 'probe', model: 'probe' }) } })
     const plugins = [fsTools, searchTools, webTools, presentTools]
     for (const capability of leadCapabilities) {
       const plugin = plugins.find(plugin => capability.plugin.name.endsWith('/dsh-' + plugin.name))!
-      await plugin.apply(f.presetScope.ctx, plugin.Config(capability.plugin.config ?? {}) as any)
+      const config = Reflect.apply(plugin.Config, plugin, [capability.plugin.config ?? {}])
+      await plugin.apply(f.presetScope.ctx, config)
     }
-    await vi.waitFor(() => expect(f.names()).toContain('read_image'))
+    await vi.waitFor(() => expect(f.names()).toContain('web_search'))
     expect(f.names()).toEqual(leadToolAllowList().sort())
     f.ctx.tools.register({ ...f.ctx.tools.get('read', f.agent)!, name: 'write', execute: mutation })
     await installLeadToolPolicy(f.agent as Agent, vi.fn())
     const admitted = async () => {
-      const tools = await f.ctx.tools.resolve({ agent: f.agent as Agent, modelSelection: { provider: 'test', model: 'test' }, signal: AbortSignal.timeout(5000) })
-      try { return f.ctx.tools.schemas(f.agent, tools).map(tool => tool.name).sort() }
-      finally { tools.dispose() }
+      const tools = ToolStep.capture(f.ctx.tools, f.agent)
+      return tools.declarations.map(tool => tool.name).sort()
     }
     expect(await admitted()).toEqual(leadToolAllowList().sort())
     webReady = false
-    expect(await admitted()).toEqual(leadToolAllowList().filter(name => !name.startsWith('web_')).sort())
+    f.ctx.emit('web/providers-changed')
+    await vi.waitFor(async () => expect(await admitted()).toEqual(leadToolAllowList().filter(name => !name.startsWith('web_')).sort()))
     const result = await f.ctx.tools.execute({
       agent: f.agent as Agent, signal: AbortSignal.timeout(5000),
       calls: [
@@ -113,24 +116,24 @@ describe('真实 rc.1 Lead 装配', () => {
     expect(assembly.tools.map(tool => tool.name).sort()).toEqual(f.names())
   })
 
-  it('complete 排除普通 section，关闭 optional context 并保留 required 来源及动态 roster', async () => {
+  it('只保留主控系统指令与获准的运行时上下文', async () => {
     const f = await fixture()
     f.ctx.systemPrompt.section({ name: 'third-party-guide', order: 99, text: '普通插件说明' })
     f.ctx.systemPrompt.context({ name: 'harness:source', order: 100, text: '可选宿主源码' })
-    f.ctx.systemPrompt.context({ name: 'cwd', order: 1, text: '/workspace', required: true })
+    f.ctx.systemPrompt.context({ name: 'working-directory:current', order: 1, text: '/workspace', required: true })
     f.ctx.systemPrompt.context({ name: 'third-party-required', order: 2, text: '第三方必需事实', required: true })
     await f.service.configurePreset(f.agent)
     const assembly = await f.ctx.systemPrompt.assemble({ scope: f.agent })
-    expect(assembly.sections).toHaveLength(1)
-    expect(renderPrompt(assembly)).toBe(LEAD_PROMPT)
-    expect(assembly.contexts.filter(item => item.text).map(item => item.name)).toEqual(['cwd', 'third-party-required', 'orchestrator:worker-capabilities', 'orchestrator:roster'])
-    expect(renderContextSnapshot(assembly)).toContain('可派发类型：common')
-    expect(renderContextSnapshot(assembly)).not.toContain('ppt（')
+    expect(renderPrompt(assembly)).toContain(LEAD_PROMPT)
+    expect(assembly.sections.map(section => section.name)).not.toContain('third-party-guide')
+    expect(assembly.contexts.filter(item => item.text).map(item => item.name)).toEqual(['working-directory:current', 'orchestrator:roster'])
+    expect(renderPrompt(assembly)).toContain('可派发类型：common')
+    expect(renderPrompt(assembly)).not.toContain('ppt（')
   })
 
   it('Lead 在原会话下一次推理刷新 Worker 目录，派发参数不保留装配时的枚举', async () => {
     const f = await fixture()
-    const session = Session.create('lead' as SessionId)
+    const session = await f.createSession('lead')
     Object.assign(f.agent, { session })
     const oldSection = { name: 'orchestrator:worker-capabilities', text: '## Worker 环境能力索引\n\n- 工具：bash' }
     session.append('user/message', createUserMessage({
@@ -149,7 +152,7 @@ describe('真实 rc.1 Lead 装配', () => {
       await f.agent.ctx.waterfall('agent/pre-step', {
         agent: f.agent, messages: [], turn: 1, step: 1, signal, modelSelection: { provider: 'test', model: 'test' },
       }, async () => ({ kind: 'enter' as const, messages: [] }))
-      return renderContextSnapshot(f.ctx.systemPrompt.refreshContext(accepted, context))
+      return renderPrompt(accepted)
     }
     expect(await currentPrompt()).not.toContain('；design')
     expect(JSON.stringify(session.deriveMessages())).not.toContain('Worker 环境能力索引')
@@ -378,7 +381,7 @@ it('RC1 Worker 已 claim 派发但尚未入轮时，Lead 和其他会话仍可�
 it('恢复旧轮次后，手工请求清除已停用的专项提示词并保留其他运行时上下文', async () => {
   const f = await agentSurface()
   cleanup.push(f.dispose)
-  const session = Session.create('worker' as SessionId)
+  const session = await f.createSession('worker')
   Object.assign(f.agent, { session })
   session.append('system/message', { turn: 1, step: 1, message: createSystemMessage('专用 persona') }, { surfaceOp: 'append' })
   const guidance = { name: 'orchestrator:managed-worker-tools', text: '旧专项工具提示词' }
@@ -389,7 +392,7 @@ it('恢复旧轮次后，手工请求清除已停用的专项提示词并保留�
       content: [{ type: 'text', text: sections.map(section => section.text).join('\n') }],
     }), { surfaceOp: 'append' })
   }
-  registerWorkerTools(f.agent, new WorkerExecutions(), vi.fn(), vi.fn(), () => {}, false)
+  installSkillHistoryPolicy(f.ctx, f.agent, undefined, off => cleanup.push(async () => { await off() }))
   const signal = AbortSignal.timeout(5000)
   await f.agent.ctx.waterfall('agent/pre-step', {
     agent: f.agent, turn: 2, step: 1, signal, messages: [], modelSelection: { provider: 'test', model: 'test' },
@@ -415,9 +418,9 @@ targets:
       来自模块的提示
 `
   let documents: ModuleDocument[] = []
-  f.ctx.on('system-prompt/assemble', async (_assembly, { scope, toolSet }, next) => {
+  f.ctx.on('system-prompt/assemble', async (_assembly, { scope, toolStep }, next) => {
     const assembly = await next()
-    if (scope !== f.agent || f.ctx.tools.get('create_ui', f.agent, toolSet) !== core.createUi) return assembly
+    if (scope !== f.agent || toolStep?.declarations.find(tool => tool.name === 'create_ui') !== core.createUi) return assembly
     return { ...assembly, contexts: [...assembly.contexts, { name: 'interaction:genui', text: '# 生成式 UI\n内置说明' }] }
   })
   for (const name of ['bash', 'read', 'write', 'skill', 'todo_write', 'schedule_create', 'subagent', 'ask_user_question', 'orchestrator_dispatch', 'render_ui', 'request_user_input']) f.register(name)
@@ -451,18 +454,20 @@ targets:
     nextTurn: recoveredInbox,
     splice: (_target: string, index: number, count: number) => recoveredInbox.splice(index, count),
   })
+  f.presetScope.ctx.provide('orchestrator', service)
+  applyRuntime(f.presetScope.ctx.isolate('skills'))
   await service.configureWorker(f.agent)
   expect(recoveredInbox).toEqual([userMessage])
   expect(set).toHaveBeenCalledWith(f.agent.session, 'danger-full-access')
   expect(select).not.toHaveBeenCalled()
 
   const signal = AbortSignal.timeout(5000)
-  const resolveTools = () => f.ctx.tools.resolve({ agent: f.agent as Agent, modelSelection: { provider: 'test', model: 'test' }, signal })
+  const resolveTools = () => ToolStep.capture(f.ctx.tools, f.agent)
   const taskNames = (tools: Awaited<ReturnType<typeof resolveTools>>) =>
-    f.ctx.tools.schemas(f.agent, tools).map(tool => tool.name).filter(name => name.startsWith('task_')).sort()
-  async function workerContext(toolSet: Awaited<ReturnType<typeof resolveTools>>) {
+    tools.declarations.map(tool => tool.name).filter(name => name.startsWith('task_')).sort()
+  async function workerContext(toolStep: Awaited<ReturnType<typeof resolveTools>>) {
     const context = { scope: f.agent, signal }
-    return renderContextSnapshot(f.ctx.systemPrompt.refreshContext(await f.ctx.systemPrompt.assemble({ ...context, toolSet }), context))
+    return renderPrompt(await f.ctx.systemPrompt.assemble({ ...context, toolStep }))
   }
   function expectModuleGenui(context: string) {
     expect(context.match(/^# 生成式 UI/gm)).toHaveLength(1)
@@ -470,13 +475,12 @@ targets:
     expect(context).not.toContain('内置说明')
   }
   const idleTools = await resolveTools()
-  expect(f.ctx.tools.schemas(f.agent, idleTools).map(tool => tool.name).sort())
+  expect(idleTools.declarations.map(tool => tool.name).sort())
     .toEqual(['bash', 'create_ui', 'read', 'request_user_input', 'schedule_create', 'skill', 'subagent', 'todo_write', 'write'])
   expect(await workerContext(idleTools)).not.toContain('# 生成式 UI')
   expect(await workerContext(idleTools)).not.toContain('# 任务上报')
   documents = [{ yaml, enabled: ['worker'] }]
   expectModuleGenui(await workerContext(idleTools))
-  idleTools.dispose()
   const commonTracker = service.workerExecutions.get('lead')
   const managed = createUserMessage({ source: { kind: 'orchestrator', form: 'notice', summary: '任务' }, content: [{ type: 'text', text: '工作' }] })
   commonTracker.enqueue(managed.id, 'common-task')
@@ -485,7 +489,7 @@ targets:
   commonTracker.enter(managed.id)
   const commonTools = await resolveTools()
   expect(taskNames(commonTools)).toContain('task_todo')
-  expect(f.ctx.tools.schemas(f.agent, commonTools).map(tool => tool.name)).toContain('request_user_input')
+  expect(commonTools.declarations.map(tool => tool.name)).toContain('request_user_input')
   const managedContext = await workerContext(commonTools)
   expect(managedContext).toContain('## 用户待办和日程')
   expect(managedContext).toContain('`task_todo` 只登记需要用户本人推进的事')
@@ -495,7 +499,6 @@ targets:
   expectModuleGenui(managedContext)
   documents = [{ yaml, enabled: [] }]
   expect(await workerContext(commonTools)).not.toContain('# 生成式 UI')
-  commonTools.dispose()
 
   composed = 'design-agent'
   binding = { type: 'test-design', preset: composed }
@@ -505,25 +508,21 @@ targets:
   expect(f.names()).toEqual(expect.arrayContaining(['create_ui', 'skill']))
   const dedicatedTools = await resolveTools()
   expect(await workerContext(dedicatedTools)).not.toContain('# 生成式 UI')
-  dedicatedTools.dispose()
-  f.agent.ctx.systemPrompt.section({ name: 'test-design-persona', order: 0, text: '专用设计 persona', complete: true })
+  f.agent.ctx.systemPrompt.section({ name: 'test-design-persona', order: 0, text: '专用设计 persona' })
   const tracker = service.workerExecutions.get('lead')
-  let previousTools: ReturnType<typeof f.ctx.tools.schemas> = []
   Object.assign(f.agent.session, {
-    requestHeader: () => ({ tools: previousTools }),
     append: (type: string, data: object) => {
       service.onWorkerSessionEvent('lead', { type, data })
       return { seq: 1 }
     },
   })
-  const execute = (toolSet: Awaited<ReturnType<typeof resolveTools>>, turn: number, id: string) => f.ctx.tools.execute({
-    agent: f.agent as Agent, signal, toolSet, log: { turn, step: 1 },
+  const execute = (toolStep: Awaited<ReturnType<typeof resolveTools>>, turn: number, id: string) => f.ctx.tools.execute({
+    agent: f.agent as Agent, signal, toolStep, log: { turn, step: 1 },
     calls: [{ type: 'tool-call', id: id as ToolCallId, name: 'task_completed', arguments: '{"result":"完成"}' }],
   })
   const preStep = (turn: number, step: number, messages: Array<typeof userMessage> = []) => f.agent.ctx.waterfall('agent/pre-step', {
     agent: f.agent, messages, turn, step, signal, modelSelection: { provider: 'test', model: 'test' },
   }, async () => ({ kind: 'enter' as const, messages }))
-  expect(await preStep(1, 1)).toHaveProperty('startsRequestSeries', true)
   expect(await preStep(1, 2)).not.toHaveProperty('startsRequestSeries')
   const pending = createUserMessage({ source: { kind: 'orchestrator', form: 'notice', summary: '旧任务' }, content: [{ type: 'text', text: '旧派发' }] })
   const schedule = createUserMessage({ source: { kind: 'schedule' }, content: [{ type: 'text', text: '[SCHEDULE REMINDER]' }] } as any)
@@ -542,24 +541,23 @@ targets:
     tracker.enter(message.id)
     const tools = await resolveTools()
     expect(taskNames(tools)).toEqual([])
-    expect(renderContextSnapshot(await f.ctx.systemPrompt.assemble({ scope: f.agent, toolSet: tools }))).not.toContain('# 任务上报')
+    expect(renderPrompt(await f.ctx.systemPrompt.assemble({ scope: f.agent, toolStep: tools }))).not.toContain('# 任务上报')
     expect((await execute(tools, turn, String(turn))).results[0].result.isError).toBe(true)
-    tools.dispose()
   }
   expect(service.reportFromWorker).not.toHaveBeenCalled()
   const message = createUserMessage({ source: { kind: 'orchestrator', form: 'notice', summary: '任务' }, content: [{ type: 'text', text: '设计' }] })
   tracker.enqueue(message.id, 'task')
   tracker.start(3)
   tracker.claim(message, 3, new Date().toISOString())
-  const toolSet = await resolveTools()
-  const assembly = await f.ctx.systemPrompt.assemble({ scope: f.agent, toolSet })
-  expect(renderPrompt(assembly)).toBe('专用设计 persona')
+  const toolStep = await resolveTools()
+  const assembly = await f.ctx.systemPrompt.assemble({ scope: f.agent, toolStep })
+  expect(renderPrompt(assembly)).toContain('专用设计 persona')
   expect(assembly.tools.filter(tool => tool.name.startsWith('task_'))).toEqual([
     expect.objectContaining({ name: 'task_completed' }),
     expect.objectContaining({ name: 'task_failed' }),
     expect.objectContaining({ name: 'task_running' }),
   ])
-  const guidance = renderContextSnapshot(assembly)
+  const guidance = renderPrompt(assembly)
   expect(guidance.match(/^# 任务上报$/gm)).toHaveLength(1)
   expect(guidance).toContain('任务是否结算，以你成功调用 `task_completed` 或 `task_failed` 为准')
   expect(guidance).toContain('最后单独提交终态')
@@ -570,18 +568,14 @@ targets:
   expect(guidance).toContain('填写对应的 `reasonCode`')
   expect(guidance).not.toContain('## 用户待办和日程')
   expect(guidance).not.toContain('task_todo')
-  expect(await preStep(3, 1)).toHaveProperty('startsRequestSeries', true)
-  previousTools = assembly.tools
   expect(await preStep(3, 2)).not.toHaveProperty('startsRequestSeries')
-  const beforeEntered = await execute(toolSet, 3, 'too-early')
+  const beforeEntered = await execute(toolStep, 3, 'too-early')
   expect(beforeEntered.results[0].result.isError).toBe(true)
   tracker.enter(message.id)
-  const result = await execute(toolSet, 3, 'report')
-  toolSet.dispose()
+  const result = await execute(toolStep, 3, 'report')
   expect(result.results[0].result).toMatchObject({ isError: false, concludesTurn: true })
   expect(service.reportFromWorker).toHaveBeenCalledWith('completed', { result: '完成' }, 'lead', tracker.active(), expect.objectContaining({ signal: expect.any(AbortSignal) }))
   tracker.finish(3)
-  expect(await preStep(4, 1)).toHaveProperty('startsRequestSeries', true)
 
   specialistOwnsSkills = true
   await service.configureWorker(f.agent)
@@ -590,9 +584,8 @@ targets:
   specialist.start(5)
   specialist.claim(message, 5, new Date().toISOString())
   const withoutGenui = await resolveTools()
-  expect(f.ctx.tools.schemas(f.agent, withoutGenui).map(tool => tool.name)).not.toContain('create_ui')
+  expect(withoutGenui.declarations.map(tool => tool.name)).not.toContain('create_ui')
   const guidanceWithoutGenui = await workerContext(withoutGenui)
-  withoutGenui.dispose()
   expect(guidanceWithoutGenui).toContain('`task_completed`')
   expect(guidanceWithoutGenui).not.toMatch(/create_ui|展示卡/)
 

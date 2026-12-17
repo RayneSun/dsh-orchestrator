@@ -1,3 +1,4 @@
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import {
   TASK_COMPLETED_TOOL_PARAMETERS, TASK_FAILED_TOOL_PARAMETERS,
@@ -7,7 +8,6 @@ import type { TaskReportStatus } from '../types.ts'
 import { statusConcludesTurn } from '../state-machine.ts'
 import { toJson } from '../json.ts'
 import type { WorkerExecutions, WorkerExecution } from './execution.ts'
-import { retireRuntimeGuidance } from './runtime-guidance.ts'
 
 export const sharedJsonOutput = {
   schema: { type: 'json' as const },
@@ -41,13 +41,12 @@ const todoTool = {
   name: 'task_todo',
   description: '创建或更新用户待办和日程，返回最新 todos。',
 }
-const managedToolNames = new Set<string>([...reports.map(tool => tool.name), todoTool.name])
-const guidanceContext = 'orchestrator:managed-worker-tools'
+export const reportSection = 'orchestrator:managed-worker-tools'
 type WorkerAgent = NonNullable<ToolRunContext['agent']>
 
 const workerReportTools = new WeakSet<ToolDefinition>()
 export function isWorkerReportTool(tool: ToolDefinition | undefined): boolean {
-  return tool !== undefined && workerReportTools.has(tool)
+  return tool !== undefined && workerReportTools.has(tool.origin ?? tool)
 }
 
 function renderWorkerGuidance(getTool: (name: string) => ToolDefinition | undefined, taskTodo: boolean): string {
@@ -95,8 +94,9 @@ export function registerWorkerTools(
   todo: (args: unknown, execution: WorkerExecution, exec: ToolRunContext) => Promise<unknown>,
   keep: (dispose: () => unknown) => void,
   taskTodo: boolean,
+  allowCompletePersona = false,
 ): void {
-  const when = () => Boolean(executions.active()?.origin.taskId)
+  const definitions: ToolDefinition[] = []
   const requireExecution = (exec: ToolRunContext) => {
     if (exec.agent !== agent) throw new Error('Worker 工具调用的会话不匹配')
     return executions.fromTool(exec)
@@ -115,8 +115,7 @@ export function registerWorkerTools(
         return toJson(result)
       },
     })
-    workerReportTools.add(definition)
-    keep(agent.ctx.tools.register(definition, { when }))
+    definitions.push(definition)
   }
   if (taskTodo) {
     const definition = defineTool({
@@ -126,37 +125,63 @@ export function registerWorkerTools(
       output: sharedJsonOutput,
       execute: async (args: unknown, exec: ToolRunContext) => toJson(await todo(args, requireExecution(exec), exec)),
     })
-    workerReportTools.add(definition)
-    keep(agent.ctx.tools.register(definition, { when }))
+    definitions.push(definition)
   }
 
-  const guidanceByTurn = new WeakMap<AbortSignal, string>()
-  keep(agent.ctx.systemPrompt.context({
-    name: guidanceContext,
-    order: 600,
-    required: true,
-    interpolate: false,
-    text: ({ signal, toolSet }) => {
-      if (!when()) return ''
-      if (!toolSet) return signal ? guidanceByTurn.get(signal) ?? '' : ''
-      const text = renderWorkerGuidance(name => agent.ctx.tools.get(name, agent, toolSet), taskTodo)
-      if (signal) guidanceByTurn.set(signal, text)
-      return text
-    },
-  }))
-
-  let previousGuidance: string | undefined
-  keep(agent.ctx.on('agent/pre-step', async ({ agent: owner, turn, step, signal }, next) => {
-    const decision = await next()
-    if (owner !== agent || decision.kind !== 'enter') return decision
-    const current = when() ? guidanceByTurn.get(signal) ?? '' : ''
-    const changed = previousGuidance !== current
-    // RC1's required runtime context survives complete personas and is retained in history.
-    // Retire only this plugin's obsolete section before admitting the next request.
-    if (changed) retireRuntimeGuidance(agent.session, turn, step, guidanceContext, current)
-    previousGuidance = current
-    const hadManagedTools = agent.session.requestHeader()?.tools?.some(tool => managedToolNames.has(tool.name)) ?? false
-    if (!changed && hadManagedTools === when()) return decision
-    return { ...decision, startsRequestSeries: true }
+  let mounted: (() => void)[] = []
+  let runtimeText = ''
+  keep(executions.trackManagedTools(active => {
+    if (!active) {
+      runtimeText = ''
+      for (const dispose of mounted.splice(0).reverse()) dispose()
+      return
+    }
+    if (mounted.length) return
+    try {
+      const registry = new AgentToolRegistry()
+      const generation = executions.active()
+      for (const definition of definitions) {
+        const tool: ToolDefinition = { ...definition, execute(args, exec) {
+          if (executions.active() !== generation) throw new Error('任务上报工具所属的派发已结束')
+          return definition.execute(args, exec)
+        } }
+        workerReportTools.add(tool)
+        registry.register(tool)
+      }
+      registry.set(agent, definitions.map(tool => tool.name))
+      mounted.push(agent.ctx.tools.include(registry))
+      const guidance = (tools: readonly ToolDefinition[]) => renderWorkerGuidance(
+        name => tools.find(tool => tool.name === name), taskTodo,
+      )
+      mounted.push(agent.ctx.systemPrompt.section({
+        name: reportSection,
+        order: 600,
+        interpolate: false,
+        retirement: '本次主控派发的任务上报规则已撤回。',
+        text: ({ scope, toolStep }) => {
+          if (scope !== agent) return ''
+          const tools = toolStep?.declarations ?? agent.ctx.tools.getAll(agent)
+          return guidance(tools)
+        },
+      }))
+      // 专用预设可保留完整人设。平台会抑制其他系统段，此时只在必需上下文呈现同一份上报说明。
+      if (allowCompletePersona) {
+        mounted.push(agent.ctx.systemPrompt.context({
+          name: reportSection, order: 600, required: true, interpolate: false,
+          text: ({ scope }) => scope === agent ? runtimeText : '',
+        }))
+        mounted.push(agent.ctx.on('system-prompt/assemble', async (_assembly, { scope, toolStep }, next) => {
+          const assembly = await next()
+          if (scope !== agent) return assembly
+          runtimeText = assembly.sections.some(section => section.complete)
+            ? guidance(toolStep?.declarations ?? agent.ctx.tools.getAll(agent)) : ''
+          return { ...assembly, contexts: assembly.contexts.map(section => section.name === reportSection
+            ? { ...section, text: runtimeText } : section) }
+        }))
+      }
+    } catch (error) {
+      for (const dispose of mounted.splice(0).reverse()) dispose()
+      throw error
+    }
   }))
 }

@@ -1,7 +1,3 @@
-import { fullCalendarStyles } from './fullcalendar-styles.ts'
-
-const STYLE_ID = 'may-dsh-orchestrator-style'
-const CSS = `
 .dsho-settings{display:grid;gap:14px;max-width:800px;margin:4px 0;container-type:inline-size;color:var(--dsw-alias-label-primary,light-dark(#24262b,#f0f0f2));--ds-settings-surface:var(--dsw-alias-bg-layer-2,light-dark(#fff,#232326));--ds-settings-input:var(--dsw-alias-bg-layer-1,light-dark(#fafafd,#1b1b1e));--ds-settings-line:var(--dsw-alias-border-l2,light-dark(#e4e5ea,#3b3b41));--ds-settings-muted:var(--dsw-alias-label-secondary,light-dark(#616571,#b4b7c2));--ds-settings-accent:light-dark(#315dc2,#92b4ff)}
 .dsho-settings-section{display:grid;gap:12px;min-width:0;margin:0;padding:16px;border:1px solid var(--ds-settings-line);border-radius:12px;background:var(--ds-settings-surface)}
 .dsho-settings-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
@@ -296,11 +292,3 @@ const CSS = `
 
 /* 日程行来源回链（日程页多的一行） */
 .dsho-src{flex-basis:100%;font-size:10px;color:var(--dsw-alias-label-tertiary);margin:2px 0 0 23px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-`
-export function adoptStyles(): void {
-  if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return
-  const tag = document.createElement('style')
-  tag.id = STYLE_ID
-  tag.textContent = `${fullCalendarStyles}\n${CSS}`
-  document.head.appendChild(tag)
-}

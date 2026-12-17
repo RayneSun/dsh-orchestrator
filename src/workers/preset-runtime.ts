@@ -1,16 +1,29 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import type { ScopeKey } from '@deepseek-ai/dsh-scope'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { ModuleRole } from './modules.ts'
 
-export const name = 'orchestrator-worker-runtime'
+export const name = 'orchestrator-preset-runtime'
 export const inject = ['orchestrator', 'tools']
 
-export function apply(ctx: Context) {
-  // 原生 skill 共用隔离后的目录、加载与用户调用入口。
-  ctx.provide('skills', ctx.orchestrator.workerSkills())
-  // restrict 跳过 Agent 自有注册，模型清单在预设的原生执行器中再按同一规则过滤。
-  const native = new NativeToolExecutor(ctx)
-  ctx.tools.setExecutor({
-    describe: definitions => native.describe(definitions.filter(tool => ctx.orchestrator.admitsCommonWorkerTool(tool))),
-    execute: input => native.execute(input),
-  })
+class PresetTools extends NativeToolRegistry {
+  constructor(private readonly admits: (tool: ToolDefinition) => boolean) {
+    super('Orchestrator preset')
+  }
+
+  override get(name: string, scope?: ScopeKey): ToolDefinition | undefined {
+    const tool = super.get(name, scope)
+    return tool && this.admits(tool) ? tool : undefined
+  }
+
+  override getAll(scope?: ScopeKey): readonly ToolDefinition[] {
+    return super.getAll(scope).filter(this.admits)
+  }
+}
+
+export function apply(ctx: Context, config: { role?: ModuleRole } = {}) {
+  const role = config.role ?? 'worker'
+  if (role === 'worker') ctx.provide('skills', ctx.orchestrator.workerSkills())
+  ctx.tools.setRoot(new PresetTools(tool => ctx.orchestrator.admitsPresetTool(role, tool)))
 }

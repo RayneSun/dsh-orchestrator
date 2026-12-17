@@ -1,12 +1,12 @@
 import { describe, it, expect, vi } from 'vitest'
 import { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { AgentToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { OrchestratorService } from '../src/service.ts'
 import { apply as applyRuntime } from '../src/workers/preset-runtime.ts'
 import { applyModuleEdit, moduleDraft, parseModuleDraft, toolsToCheck } from '../src/client/capability-module-config.ts'
 import { createScope, scopeParentOf } from '@deepseek-ai/dsh-scope'
 import { installStandardTools } from '../src/workers/standard-capabilities.ts'
-import { WORKER_PRESET, WorkerCatalog } from '../src/workers/catalog.ts'
+import { LEAD_PRESET, WORKER_PRESET, WorkerCatalog } from '../src/workers/catalog.ts'
 import { configuredModules, moduleYaml, parseModuleYaml, type WorkerModules } from '../src/workers/modules.ts'
 import { interactionFixture } from './helpers/interaction.ts'
 import { agentSurface } from './helpers/agent-surface.ts'
@@ -26,7 +26,7 @@ describe('通用执行白名单', () => {
     const f = await agentSurface({
       orchestrator: {
         workerSkills: () => service.workerSkills(),
-        admitsCommonWorkerTool: tool => service.admitsCommonWorkerTool(tool),
+        admitsPresetTool: (role, tool) => service.admitsPresetTool(role, tool),
       },
       skills: {
         get: loadSkill,
@@ -48,8 +48,8 @@ describe('通用执行白名单', () => {
     applyRuntime(f.presetScope.ctx.isolate('skills'))
     const describe = () => f.ctx.systemPrompt.assemble({ scope: f.agent })
     const names = async () => (await describe()).tools.map(tool => tool.name)
-    const call = (name: string, toolSet?: Awaited<ReturnType<typeof f.ctx.tools.resolve>>) => f.ctx.tools.execute({
-      agent: f.agent, signal: AbortSignal.timeout(5000), toolSet,
+    const call = (name: string, toolStep?: ToolStep) => f.ctx.tools.execute({
+      agent: f.agent, signal: AbortSignal.timeout(5000), toolStep,
       calls: [{ type: 'tool-call', id: name as ToolCallId, name, arguments: '{}' }],
     })
     try {
@@ -73,11 +73,10 @@ describe('通用执行白名单', () => {
 
       const removeSkillTool = f.register('skill', f.presetScope.ctx)
       const signal = AbortSignal.timeout(5000)
-      const toolSet = await f.ctx.tools.resolve({ agent: f.agent, signal, modelSelection: { provider: 'test', model: 'test' } })
-      const genui = await f.ctx.systemPrompt.assemble({ scope: f.agent, signal, toolSet })
+      const toolStep = ToolStep.capture(f.ctx.tools, f.agent)
+      const genui = await f.ctx.systemPrompt.assemble({ scope: f.agent, signal, toolStep })
       expect(f.ctx.systemPrompt.refreshContext(genui, { scope: f.agent, signal }).contexts
         .some(context => context.text.includes('# 生成式 UI'))).toBe(false)
-      toolSet.dispose()
       removeSkillTool()
 
       modules = { [module.id]: module, second: { ...module, tools: ['create_ppt_project'], skills: [] } }
@@ -85,10 +84,10 @@ describe('通用执行白名单', () => {
       const unregisterLate = f.register('late_ppt_tool', f.presetScope.ctx)
       expect(await names()).toEqual(['create_ppt_project', 'create_ui', 'late_ppt_tool', 'read', 'request_user_input', 'session_ppt_tool'])
       expect(await skills.get(externalSkill.name)).toBe(externalSkill)
-      expect(await skills.get('genui')).toMatchObject({ content: core.genui.content, provider: 'dsh-interaction-core' })
+      expect(await skills.get('genui')).toMatchObject({ content: core.genui.content, provider: '@cmjt/dsh-interaction-core' })
       expect((await call('session_ppt_tool')).results[0].result.isError).toBe(false)
 
-      const session = Session.create(f.agent.session.id as SessionId)
+      const session = await f.createSession(f.agent.session.id)
       Object.assign(f.agent, { session })
       f.register('skill', f.presetScope.ctx)
       const modelSelection = { provider: 'test', model: 'test' }
@@ -113,7 +112,7 @@ describe('通用执行白名单', () => {
       expect(JSON.stringify(session.deriveMessages())).not.toContain(externalSkill.content)
       expect(await skills.get(externalSkill.name)).toBeUndefined()
 
-      const previous = await f.ctx.tools.resolve({ agent: f.agent, signal: AbortSignal.timeout(5000), modelSelection: { provider: 'test', model: 'test' } })
+      const previous = ToolStep.capture(f.ctx.tools, f.agent)
       unregisterLate()
 
       modules = { ...modules, [module.id]: { ...module, enabled: false } }
@@ -121,7 +120,6 @@ describe('通用执行白名单', () => {
       expect(await names()).toEqual(['create_ppt_project', 'create_ui', 'read', 'request_user_input', 'skill'])
       expect((await call('session_ppt_tool', previous)).results[0].result.isError).toBe(true)
       expect(await skills.get(externalSkill.name)).toBeUndefined()
-      previous.dispose()
     } finally {
       await service['resetInstalled'](String(f.agent.session.id))
       await f.dispose()
@@ -172,7 +170,9 @@ targets:
       f.register('session_only_tool', f.agent.ctx)
       f.register('standard_tool', standard.ctx)
       const portable = f.ctx.tools.get('standard_tool', key)!
-      standard.ctx.tools.register({ ...portable, name: 'standard_conditional' }, { when: () => true })
+      const conditional = new AgentToolRegistry()
+      conditional.register({ ...portable, name: 'standard_conditional' })
+      standard.ctx.tools.include(conditional)
       const dispose = vi.fn(async () => {})
       const acquireScope = vi.fn(async (id: string) => ({
         key: id === 'standard' ? key : scopeParentOf(f.agent), [Symbol.asyncDispose]: dispose,
@@ -189,6 +189,12 @@ targets:
       await expect(service.checkWorkerTools({ tools: ['task_completed'] })).rejects.toThrow()
       expect(await service.checkWorkerTools({ tools: [] })).toEqual({ missing: [] })
       expect(acquireScope).toHaveBeenCalledTimes(2)
+      f.register('glob', f.presetScope.ctx)
+      f.register('read', standard.ctx)
+      expect(await service.checkWorkerTools({
+        target: 'lead', tools: ['glob', 'read', 'request_user_input', 'preset_tool', 'standard_tool'],
+      })).toEqual({ missing: ['read', 'preset_tool'] })
+      expect(acquireScope.mock.calls.slice(2)).toEqual([[LEAD_PRESET], ['standard']])
     } finally { await standard.dispose(); await f.dispose() }
   })
 
@@ -198,7 +204,6 @@ targets:
     const f = await agentSurface({ agentPresets: { acquireScope: async () => ({ key, [Symbol.asyncDispose]: disposeSource }) } })
     const standard = createScope(f.ctx, key)
     const cleanup: Array<() => unknown> = []
-    const modelSelection = { provider: 'test', model: 'test' }
     const signal = AbortSignal.timeout(5000)
     try {
       const unregister = f.register('standard_tool', standard.ctx)
@@ -207,14 +212,13 @@ targets:
       await installStandardTools(f.ctx, f.agent, () => allowed, dispose => cleanup.push(dispose))
       expect(f.names()).toEqual(['standard_tool'])
       expect(disposeSource).toHaveBeenCalled()
-      const toolSet = await f.ctx.tools.resolve({ agent: f.agent, modelSelection, signal })
-      const call = () => f.ctx.tools.execute({ agent: f.agent, signal, toolSet,
+      const toolStep = ToolStep.capture(f.ctx.tools, f.agent)
+      const call = () => f.ctx.tools.execute({ agent: f.agent, signal, toolStep,
         calls: [{ type: 'tool-call', id: 'standard-call' as ToolCallId, name: 'standard_tool', arguments: '{}' }],
       })
       expect((await call()).results[0].result.isError).toBe(false)
       unregister()
       expect((await call()).results[0].result.isError).toBe(true)
-      toolSet.dispose()
       f.register('standard_tool', standard.ctx)
       await vi.waitFor(() => expect(f.names()).toEqual(['standard_tool']))
       allowed = new Set()
@@ -241,6 +245,10 @@ targets:
     const edit = { previous, next: parseModuleDraft(draft) }
     expect(toolsToCheck(edit, 'lead')).toEqual(['read_memory'])
     expect(toolsToCheck(edit, 'worker')).toEqual(['image_generate'])
+    draft.targets.lead.tools += '\nskill'
+    expect(toolsToCheck({ previous, next: parseModuleDraft(draft) }, 'lead')).toEqual(['read_memory', 'skill'])
+    draft.targets.lead.skills = 'memory-reading'
+    expect(toolsToCheck({ previous, next: parseModuleDraft(draft) }, 'lead')).toEqual(['read_memory'])
     draft.enabled = []
     expect(toolsToCheck({ previous, next: parseModuleDraft(draft) }, 'worker')).toEqual([])
   })

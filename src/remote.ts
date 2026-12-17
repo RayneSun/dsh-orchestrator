@@ -48,7 +48,7 @@ const PACKAGE = '@cmjt/dsh-orchestrator'
 
 /** 手写 typert descriptor 的公共骨架：方法之间只有 id/method 名与请求/结果 schema 不同。
  * id 必须保持完整字符串字面量（verify-packaging 在产物里检索它做 strict descriptor 校验）。 */
-function buildDescriptor(id: string, method: string, requestType: string, requestSchema: z.ZodType, resultSchema: z.ZodType) {
+function buildDescriptor<Method extends string>(id: string, method: Method, requestType: string, requestSchema: z.ZodType, resultSchema: z.ZodType) {
   return {
     id,
     service: 'orchestrator',
@@ -70,7 +70,6 @@ function buildDescriptor(id: string, method: string, requestType: string, reques
       typeSymbol: `${PACKAGE}#orchestrator/${method}:result`,
       create: () => resultSchema,
     },
-    sourceLocation: { file: 'src/service.ts', line: 0, column: 0 },
   }
 }
 

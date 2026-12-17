@@ -1,12 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { parseScheduledTurn, scheduleCreateCallId, scheduleCreateResult } from '../src/native-schedules.ts'
+import { parseScheduledTurn } from '../src/native-schedules.ts'
 
 function message(text: string, kind = 'schedule') {
   return { source: { kind }, content: [{ type: 'text', text }] }
-}
-
-function result(text: string, isError = false) {
-  return { message: { toolCallId: 'call-1', isError, content: [{ type: 'text', text }] } }
 }
 
 describe('原生 schedule 消息解析', () => {
@@ -31,24 +27,5 @@ describe('原生 schedule 消息解析', () => {
 
   it('普通用户消息不生成定时上下文', () => {
     expect(parseScheduledTurn(message('[SCHEDULE REMINDER]\nschedule_id_json: "a"', 'orchestrator'), 'now')).toBeUndefined()
-  })
-})
-
-describe('原生 schedule_create 调用配对', () => {
-  it('只捕获 schedule_create 的 callId', () => {
-    expect(scheduleCreateCallId({ name: 'schedule_create', callId: 'call-1' })).toBe('call-1')
-    expect(scheduleCreateCallId({ name: 'schedule_delete', callId: 'call-1' })).toBeUndefined()
-    expect(scheduleCreateCallId({ name: 'schedule_create' })).toBeUndefined()
-  })
-
-  it('从成功结果提取真实 scheduleId', () => {
-    expect(scheduleCreateResult(result('{"id":"schedule-a","enabled":true}')))
-      .toEqual({ callId: 'call-1', scheduleId: 'schedule-a' })
-  })
-
-  it('失败或畸形结果仍返回 callId 供清理', () => {
-    expect(scheduleCreateResult(result('{"id":"schedule-a"}', true))).toEqual({ callId: 'call-1' })
-    expect(scheduleCreateResult(result('not json'))).toEqual({ callId: 'call-1' })
-    expect(scheduleCreateResult({ message: { content: [] } })).toBeUndefined()
   })
 })

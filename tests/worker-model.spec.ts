@@ -19,6 +19,7 @@ function harness(options: {
 } = {}) {
   const service = Object.create(OrchestratorService.prototype)
   const select = vi.fn()
+  const modelController = { catalog: vi.fn(async () => options.availableCatalog ?? catalog) }
   const agent = { session: { id: 'worker' }, model: { current: () => options.current ?? { provider: 'ark', model: 'lead-current' }, select } }
   const parent = {
     options: { provider: 'snapshot', model: 'snapshot-model' },
@@ -35,12 +36,12 @@ function harness(options: {
       workerReasoningEffort: { get: () => options.configured?.reasoningEffort ?? '' },
     },
     hostCtx: {
-      sessionController: { modelCatalog: vi.fn(async () => options.availableCatalog ?? catalog) },
+      get: (name: string) => name === 'modelController' ? modelController : undefined,
       logger: { warn: vi.fn(), info: vi.fn() },
     },
     withAgent: async (_id: string, operation: (value: unknown) => Promise<unknown>) => operation(agent),
   })
-  return { service, parent, agent, select }
+  return { service, parent, agent, select, modelController }
 }
 
 describe('Worker 默认模型', () => {
@@ -56,6 +57,12 @@ describe('Worker 默认模型', () => {
     await expect(service.workerModelOptions(parent)).resolves.toMatchObject({
       provider: 'ark', model: 'lead-current',
     })
+  })
+
+  it('默认 Worker 模型未指定推理强度时使用该模型的默认值', async () => {
+    const { service, parent } = harness({ configured: { provider: 'ark', model: 'worker-default' } })
+    const lead = { ...parent, options: { ...parent.options, reasoningEffort: 'high' } }
+    expect((await service.workerModelOptions(lead)).reasoningEffort).toBeUndefined()
   })
 
   it('未设置默认模型时保持 Lead 继承逻辑', async () => {
@@ -110,7 +117,7 @@ describe('旧 Worker 模型维护', () => {
 
   it('目录查询失败时保持旧模型，避免误切换', async () => {
     const fixture = harness({ current: { provider: 'ark', model: 'lead-current' } })
-    fixture.service.hostCtx.sessionController.modelCatalog.mockRejectedValue(new Error('offline'))
+    fixture.modelController.catalog.mockRejectedValue(new Error('offline'))
     await fixture.service.refreshWorkerModelIfUnavailable('worker', fixture.parent)
     expect(fixture.select).not.toHaveBeenCalled()
   })

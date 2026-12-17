@@ -1,10 +1,10 @@
 # AGENTS.md — dsh-orchestrator 开发指引
 
-面向接管本仓库的 AI 编码助手。读完本文件再动手。当前仓库版本 0.4.0，文档入口见 [README.md](README.md)。
+面向接管本仓库的 AI 编码助手。读完本文件再动手。版本以 [package.json](package.json) 为准，文档入口见 [README.md](README.md)。
 
 ## 项目是什么
 
-`@cmjt/dsh-orchestrator`：DSH（DeepSeek Harness，最低 `0.2.2-rc.1`）的编排插件。同一个 profile 需要先安装并启用 `dsh-interaction-core@^0.2.0`。
+`@cmjt/dsh-orchestrator` 是 DSH 的编排插件，支持范围以 `package.json` 的 `engines.dsh` 为准。开发与验收基线为 DSH `0.3.0-rc.3`。
 
 - **Lead**（主会话，预设 `may-orchestrator-lead`）：理解需求、路由、派发、转发结果。继承工具使用 `capabilities.ts` 生成的封闭 allow。完整 persona 排除普通系统提示段，自身挂载编排和 Core 提问工具。
 - **Worker**（持久**根会话**，预设 `may-orchestrator-worker`）：执行任务。由 `agents.create` 创建，与主会话同为一等会话，可使用原生日程。通用执行采用内置与启用模块的工具和 Skill 白名单，问答及展示由 Interaction Core 提供。专用 Worker 依自己的预设装配。
@@ -15,7 +15,7 @@
 
 ## 本机环境与硬性约束
 
-- 3080 验收位于 Apple container `dsh-orchestrator-dev`，实际 CLI 是 `/usr/local/bin/dsh` 指向 `/opt/dsh-0.2.2-rc.1/bin/dsh`，Web profile 位于容器的 `/root/.dsh/profiles/web`。先用 `dsh --version` 核对实际 CLI。保留宿主机 GUI 不动。
+- 3080 验收位于 Apple container `dsh-orchestrator-dev`，CLI 为 `/usr/local/bin/dsh`，Web profile 为 `/root/.dsh/profiles/web`。先核对 `dsh --version` 与 `node --version`。运行时位置及回滚见[部署与回滚](docs/deployment.md)。保留宿主机 GUI 不动。
 - 容器内 Web 重启使用本机脚本 `scripts/start-dsh-web-container.sh --restart`。将 Core 与 Orchestrator 的已验收归档装进同一个 profile。
 - 执行权限遵循当前环境；无需额外审批时直接操作。GitHub 访问不稳定，push/release 失败时按用户约定请求开代理。
 - pnpm 供应链校验在沙箱无网时会挂起：typecheck/test/build 直接用 `./node_modules/.bin/tsc|vitest|tsdown`；`pnpm install` 使用 `CI=true npm_config_cache=/private/tmp/dsh-orchestrator-npm-cache`，改 manifest 后加 `--no-frozen-lockfile`。
@@ -24,28 +24,33 @@
 
 ## 正式发包
 
-1. 日常开发在 `alpha` 提交并同步。正式发包前核对工作区、`origin/main`、上一正式版本、远端标签、GitHub Release 和私有 Verdaccio。把已同步的 `alpha` 合入最新 `main`，按用户授权确认本次版本。确认后在 `main` 更新 `package.json`、README、AGENTS、受影响的接口文档和发布说明。
-2. 预检凭据泄露、待发布改动和包内容。两套类型检查、全量测试和构建可并行，包清单检查在构建后运行。同一源码和依赖快照的检查执行一遍。
+1. 有 Alpha 的项目先在该分支提交并推送。拉取最新 `main`，再合入已同步的 Alpha。核对上一正式版、远端标签、GitHub Release 和 Verdaccio，确认新版本后，在 `main` 更新版本、相关文档和发布说明。
+2. 扫描待提交代码和入包文件中的凭据、本地配置及运行日志。按下方命令检查。互不依赖的检查并行，同一快照的检查只跑一次。
+3. 从 `main` 构建并正式打包一次，归档放在项目根目录 `dist/`。记录 tgz 绝对路径和摘要。提交发布版本，在该提交创建 `v<version>` 标签，只推送 `main` 和本次标签。保留历史版本。
+4. 用同一份 tgz 并行发布 GitHub Release 和私有 Verdaccio。GitHub Release 上传构建后的 tgz 和项目需要的附加资产。私库执行 `npm publish <tgz绝对路径> --registry http://36.138.53.195:4873/`。
+5. 核对远端标签、GitHub Release 资产和私库中的精确版本。渠道提供摘要时，用元数据对照指纹。任一渠道失败，保留原始 tgz，只补发缺失渠道。清理本地旧包前确认它未被运行环境或回滚引用。3080 部署单独执行。
+6. 每个项目双渠道验证通过后，报告版本、提交和两个发布链接，并单独给用户**一句可直接发群的更新说明**。写明项目名、版本和最重要的用户可见变化，用一句话说完。
 
-```bash
+### 本项目检查
+
+- 日常开发分支为 `alpha`。GitHub Release 附 `docs/board-api.md`。3080 操作见[部署与回滚](docs/deployment.md)。
+- 下列命令覆盖两套 TypeScript 检查、全量测试、构建、包清单和正式打包。
+
+```sh
 ./node_modules/.bin/tsc -p tsconfig.json --noEmit
 ./node_modules/.bin/tsc -p tsconfig.client.json --noEmit
 ./node_modules/.bin/vitest run
 ./node_modules/.bin/tsdown
 export npm_config_cache=/private/tmp/dsh-orchestrator-npm-cache
 node scripts/verify-packaging.mjs
+npm pack --pack-destination dist
 ```
 
-3. 正式 `npm pack --pack-destination dist` 执行一次，记录 `dist/cmjt-dsh-orchestrator-<version>.tgz` 的绝对路径和摘要。包内须有已编译的 `lib/`、`cordis.patch.yml` 和运行所需提示词。提交 `main` 并创建本次 `v<version>` annotated tag，明确推送 `main` 和这个 tag。
-4. GitHub Release 和 `npm publish <tgz绝对路径> --registry http://36.138.53.195:4873/` 使用同一原始归档，独立时并行。Release 附 tgz 和 `docs/board-api.md`，可按需附接口差异文档。发布说明逐项写明用户可见变更及兼容、协议、配置和依赖影响。
-5. 核对 GitHub Release 的标签和资产，使用 `npm view @cmjt/dsh-orchestrator@<version> version dist --registry http://36.138.53.195:4873/` 核对精确版本。渠道提供摘要时直接核对元数据。任一渠道失败，留存原包并只补发缺失渠道。常规发包使用新版本号，远端历史版本保留。
-6. 双渠道验证后，保留运行中和回滚仍引用的包，清理本地无引用的冗余归档，并给出可转发的用户侧变更摘要。3080 部署单独授权，按[部署与回滚](docs/deployment.md)执行。
-
-## 当前平台要点（0.2.2-rc.1；包含早期 rc.2 行为）
+## 当前平台要点（DSH 0.3）
 
 - **prompt 严格插值**：persona suffix 只注册 `provider`/`model` 变量，`{{cwd}}` 等未注册变量直接抛 `unknown prompt variable`（曾导致 Worker 启动即崩）。不要在 persona/suffix 里手写模板变量。
 - **cwd 自动注入**：平台 `dsh-working-directory` 给每个会话注入 `Current working directory: <path>` 上下文（dsh-base 默认加载），无需也不许在提示词里重复声明工作目录。
-- **zod 钉 4.4.3**：rc.2 把 zod 从 4.6.7 回钉 4.4.3；`pnpm-workspace.yaml` 的 `overrides.zod=4.4.3` 防止与 `dsh-storage-domain.defineDomain` 形成双实例类型冲突（pnpm v11 不读 package.json 的 pnpm 字段，必须放 pnpm-workspace.yaml；同文件还有 rc 新包的 `minimumReleaseAgeExclude`）。
+- **Zod** 固定为 4.4.3。`pnpm-workspace.yaml` 中的 override 让本插件与宿主存储契约使用一致的类型。
 - **根会话能力**：schedule（dsh-tool-schedule）、session-query 等只对 depth-0 会话开放；Worker 根会话化后可用。ralph/workflow 等新编排工具已被 Worker 黑名单覆盖。
 - **systemPrompt section/variable API**：Lead persona 使用 `complete:true/includeRuntimeContext:false`。roster 和能力描述使用 `context({required:true,interpolate:false})`。Worker 使用 scoped section 过滤运行时提示。`ctx.systemPrompt.variable()` 仅 agent scope 可用。
 - **权限预设**：`ctx.permissionPresets.set(session, 'danger-full-access')` 按会话同时切换沙箱模式与审批策略（durable，log-only 事件，重复调用 no-op）；预设表在 dsh-base cordis.patch.yml（read-only / workspace-write / danger-full-access）。
@@ -59,7 +64,7 @@ node scripts/verify-packaging.mjs
 | 模块 | 职责 |
 |---|---|
 | `types.ts` / `schedule-time.ts` | Zod 数据契约 / 日程时间解析及一致性；types 保留时间函数重导出 |
-| `native-schedules.ts` | 原生 schedule_create 调用结果配对、单条/批量定时消息来源解析 |
+| `native-schedules.ts` | 结构化日程结果及单条、批量定时消息来源解析 |
 | `model-info.ts` | DSH assistant message 模型元数据提取、Task 合并与看板展示名计算 |
 | `state-machine.ts` / `task-lifecycle.ts` | 纯状态迁移与投递开关 / 未完成任务判定（含 input_required） |
 | `service.ts` / `interaction.ts` | 宿主协调与 Interaction Core 桥接 |
@@ -114,7 +119,7 @@ node scripts/verify-packaging.mjs
 - `agentPresets.mount` 和 header 取同一个持久 preset。专用 Worker 使用自己的 persona、模型和权限。已装配的 header 和 live preset 均需匹配。Jev 后续可在 Lead 的真人消息首次推理前复用 `conversationCandidates`。
 - 冷恢复先校验持久绑定。有效绑定即使暂时停用也照常恢复历史任务，重新启用同一预设后可复用原会话。实际派发仍要求目录项启用、宿主预设可用。
 - 专用预设可调用宿主服务校验当前派发消息、工作区和实际解析出的受管上报工具。专用 Worker 没有模型选择时沿用 Lead 当前模型。
-- RC1 在 inbox claim 后解析工具 `when`，随后写入实际进入的消息并调用模型。专项使用说明作为独立运行时提示词，由当步实际可用的工具生成。工具或提示词变化时启动新的模型请求序列，并移除历史上下文中失效的专项说明。执行入口重验实际消息、轮次、根调用和原生 token。`task_todo` 在 common 的受管轮次默认启用，专用条目用 `taskTodo: true` 开启。Lead 每次推理前从宿主读取可派发的预设目录。
+- 在 `agent/inbox/claimed` 认领有效派发时，先装配专项工具，再注册对应的「任务上报」指令。结束、取消和改单时成组撤回，宿主按来源重建系统指令。执行入口重验消息、轮次、根调用和原生令牌。`task_todo` 在通用执行的受管轮次默认启用，专用条目用 `taskTodo: true` 开启。Lead 每次推理前从宿主读取可派发的预设目录。
 - Lead 和 common 使用 Core `request_user_input`。专用 Worker 可直接调用 Core `ask`。Core 待答和结果引用均以宿主确认的工具与受管执行归属为准。
 - 通用执行在独立及受管轮次都装配 Core 的 `genui`、`create_ui` 和 `request_user_input`。GenUI 提示词由启用的模块配套注入。预设内原生 `skill` 使用隔离后的 Skill 注册表。专用预设自管 Skill 时，由其装配 GenUI。
 
@@ -132,7 +137,7 @@ node scripts/verify-packaging.mjs
 ### 定时任务
 
 - Worker 预设挂载 `dsh-tool-schedule`（`schedule_list`、`schedule_view`、`schedule_create`、`schedule_edit`）。提醒绑定 Worker 会话，到点作为新消息发回该会话。
-- Host 在当前真实轮次内配对原生 `schedule_create` 的调用和结果，派发时关联绑定 Task，定时轮次只在来源可唯一定位时关联。保留 `scheduleIds` 和历史 `lastScheduleId` 读取。
+- Host 用 `tools/result` 的结构化 `schedule_create` 结果和根调用关联任务，定时轮次在来源可唯一定位时关联。活动日程由 `schedule.catalog()` 按目标会话归组。保留 `scheduleIds` 和历史 `lastScheduleId` 读取。
 - 定时轮次在 Worker 会话执行和反馈。单条与批量日程都不生成新的 Task 结算。创建定时任务的派发轮次仍应提交自己的终态。
 - `schedule/changed` 和 Worker `turn/end` 触发活动日程核对（500ms 防抖）。Conversation 依据会话原生活动日程，Task 依据自身关联 ID 与活动 ID 的交集，投影 `hasActiveSchedule`。
 

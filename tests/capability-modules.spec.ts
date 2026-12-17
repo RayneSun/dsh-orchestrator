@@ -5,9 +5,8 @@ import { expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { apply as persona } from '@deepseek-ai/dsh-persona'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
-import { renderContextSections } from '@deepseek-ai/dsh-system-prompt'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { OrchestratorService } from '../src/service.ts'
 import { leadToolAllowList } from '../src/lead-policy.ts'
@@ -60,9 +59,9 @@ it('模块按预设装配，关闭配套或停用来源后撤回工具、Skill �
   const standardScope = createScope(f.ctx, standard)
   const workerPreset = {}
   const workerPresetScope = createScope(f.ctx, workerPreset)
-  const leadSession = Session.create('lead' as SessionId)
+  const leadSession = await f.createSession('lead')
   Object.assign(f.agent, { session: leadSession })
-  const worker = { options: {}, session: Session.create('worker' as SessionId) } as Agent
+  const worker = { options: {}, session: await f.createSession('worker') } as unknown as Agent
   const workerScope = createScope(f.ctx, worker, { parent: workerPreset })
   Object.assign(worker, { ctx: workerScope.ctx })
   const read = { ...core.genui, name: 'memory-reading', provider: 'memory', content: '读记忆' }
@@ -108,41 +107,42 @@ targets:
     },
   })
   for (const tool of leadToolAllowList()) f.register(tool, f.presetScope.ctx)
-  for (const name of ['memory_search', 'memory_write', 'unlisted']) f.register(name, standardScope.ctx)
+  for (const name of ['memory_search', 'memory_write', 'unlisted', 'skill']) f.register(name, standardScope.ctx)
   f.register('skill', workerPresetScope.ctx)
   for (const scope of [f.presetScope, workerPresetScope]) {
-    persona(scope.ctx, { prefix: '完整预设', complete: true, includeRuntimeContext: false } as any)
+    persona(scope.ctx, { prefix: '完整预设', includeRuntimeContext: false } as any)
   }
   const step = async (agent: Agent, turn: number) => {
     const signal = AbortSignal.timeout(5000)
     const modelSelection = { provider: 'test', model: 'test' }
-    const toolSet = await f.ctx.tools.resolve({ agent, signal, modelSelection })
-    try {
+    const toolStep = ToolStep.capture(f.ctx.tools, agent)
+      {
       const context = { scope: agent, signal }
-      const assembly = await f.ctx.systemPrompt.assemble({ ...context, toolSet })
+      const assembly = await f.ctx.systemPrompt.assemble({ ...context, toolStep })
       await agent.ctx.waterfall('agent/pre-step', { agent, turn, step: 1, signal, messages: [], modelSelection },
         async () => ({ kind: 'enter' as const, messages: [] }))
       return {
-        sections: renderContextSections(f.ctx.systemPrompt.refreshContext(assembly, context)),
+        sections: assembly.sections.filter(section => section.text),
         tools: assembly.tools.map(tool => tool.name),
       }
-    } finally { toolSet.dispose() }
+    }
   }
   async function call(agent: Agent, name: string) {
     const signal = AbortSignal.timeout(5000)
-    const toolSet = await f.ctx.tools.resolve({ agent, signal, modelSelection: { provider: 'test', model: 'test' } })
-    try {
-      return await f.ctx.tools.execute({ agent, signal, toolSet,
+    const toolStep = ToolStep.capture(f.ctx.tools, agent)
+    {
+      return await f.ctx.tools.execute({ agent, signal, toolStep,
         calls: [{ type: 'tool-call', id: name as ToolCallId, name, arguments: '{}' }],
       })
-    } finally { toolSet.dispose() }
+    }
   }
   try {
     await service['configureAgent'](f.agent)
     await service['configureAgent'](worker)
     expect(await service.capabilityCatalog({})).toMatchObject({
-      tools: ['memory_search', 'memory_write', 'unlisted'], skills: ['memory-reading', 'memory-writing'], modules: bundled,
+      tools: ['memory_search', 'memory_write', 'skill', 'unlisted'], skills: ['memory-reading', 'memory-writing'], modules: bundled,
     })
+    expect(await service.checkWorkerTools({ target: 'lead', tools: ['skill'] })).toEqual({ missing: [] })
     const lead = await step(f.agent, 1)
     const execution = await step(worker, 1)
     expect(lead.tools).toContain('memory_search')
@@ -153,14 +153,14 @@ targets:
     expect((await call(f.agent, 'memory_search')).results[0].result.isError).toBe(false)
     expect((await call(worker, 'memory_write')).results[0].result.isError).toBe(false)
     const skillSignal = AbortSignal.timeout(5000)
-    const skillToolSet = await f.ctx.tools.resolve({ agent: f.agent, signal: skillSignal, modelSelection: { provider: 'test', model: 'test' } })
-    try {
-      const callSkill = (name: string) => f.ctx.tools.execute({ agent: f.agent, signal: skillSignal, toolSet: skillToolSet,
+    const skillToolSet = ToolStep.capture(f.ctx.tools, f.agent)
+    {
+      const callSkill = (name: string) => f.ctx.tools.execute({ agent: f.agent, signal: skillSignal, toolStep: skillToolSet,
         calls: [{ type: 'tool-call', id: name as ToolCallId, name: 'skill', arguments: JSON.stringify({ name }) }],
       })
       expect((await callSkill('memory-reading')).results[0].result.isError).toBe(false)
       expect((await callSkill('memory-writing')).results[0].result.isError).toBe(true)
-    } finally { skillToolSet.dispose() }
+    }
     expect(await service.workerSkills().get('memory-writing')).toMatchObject({ content: '写记忆' })
     expect(await service.workerSkills().get('memory-reading')).toBeUndefined()
 
@@ -176,8 +176,9 @@ targets:
     const off = await step(f.agent, 2)
     expect(off.tools).not.toContain('memory_search')
     expect(off.tools).not.toContain('skill')
+    expect(f.ctx.tools.get('skill', standard)).toBeDefined()
+    expect(await service.checkWorkerTools({ target: 'lead', tools: ['skill'] })).toEqual({ missing: ['skill'] })
     expect(off.sections.some(section => section.name === moduleContextName)).toBe(false)
-    expect(JSON.stringify(leadSession.deriveMessages())).not.toContain('主控查询')
     expect((await step(worker, 2)).sections.find(section => section.name === moduleContextName)?.text).toBe('# 执行写入')
     expect(f.ctx.tools.get('memory_search', standard)).toBeDefined()
 

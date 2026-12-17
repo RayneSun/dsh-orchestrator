@@ -7,15 +7,16 @@ import { TaskBox, TagChip, ModelCredit, taskStatusLabels, shortTime, durationTex
 import { SchedulePane } from './schedule-pane.tsx'
 import { sortSchedules } from './schedule-ordering.ts'
 import { activeTaskStatuses } from '../types.ts'
-import { BOARD_REVEAL_EVENT, isDispatchedTask } from './task-attention.ts'
+import { BOARD_REVEAL_EVENT, isDispatchedTask, subscribeBoardSnapshot } from './task-attention.ts'
 
 import type { ConversationRecord, ScheduleSnapshot, Snapshot, TaskSnapshot } from '../types.ts'
 
 interface BoardProps {
   sessionId?: string
   useTabInfo?: () => { tab: { navigation?: { params?: unknown }; actions?: { close(): void } } }
-  orchestrator: Omit<OrchestratorClient, 'snapshot'> & {
+  orchestrator: {
     snapshot(request: SnapshotRequest): Promise<{ ok: true; value: Snapshot } | { ok: false; error?: { message?: string } }>
+    setScheduleStatus(request: Parameters<OrchestratorClient['setScheduleStatus']>[0]): Promise<{ ok: boolean; error?: { message?: string } }>
   }
   remoteEvents: {
     $on(event: string, listener: () => void): () => void
@@ -49,7 +50,7 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
   closeTab?: () => void
 }): React.ReactElement | null {
   const [snapshot, setSnapshot] = useState<Snapshot | undefined>()
-  const requestSeq = useRef(0)
+  const refresh = useRef<() => Promise<void>>(undefined)
   // 用户手动折叠/展开覆盖默认行为；默认活动子会话展开、结束的折叠。
   const [collapsedOverride, setCollapsedOverride] = useState<Record<string, boolean>>({})
   const [error, setError] = useState<string>()
@@ -76,42 +77,22 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
     return () => window.removeEventListener(BOARD_REVEAL_EVENT, reveal)
   }, [sessionId])
 
-  const load = useCallback(async (seq: number) => {
-    if (!sessionId) return
-    try {
-      const result = await orchestrator.snapshot({ parentSessionId: sessionId })
-      if (requestSeq.current !== seq) return
-      if (result.ok === true) {
-        setSnapshot(result.value)
-        setError(undefined)
-      } else {
-        setError(result.error?.message ?? '读取任务看板失败')
-      }
-    } catch (err) {
-      if (requestSeq.current === seq) setError(err instanceof Error ? err.message : String(err))
-    }
-  }, [orchestrator, sessionId])
-
   useEffect(() => {
-    const seq = ++requestSeq.current
+    if (!sessionId) return
     setSnapshot(undefined)
     setError(undefined)
-    void load(seq)
-    const timer = setInterval(() => { void load(++requestSeq.current) }, 5000)
+    const feed = subscribeBoardSnapshot(orchestrator, remoteEvents, sessionId, result => {
+      if (result.ok) setSnapshot(result.value)
+      setError(result.ok === true ? undefined : result.error?.message ?? '读取任务看板失败')
+    })
+    refresh.current = feed.refresh
     const ticker = setInterval(() => setNowMs(Date.now()), 1000)
-    let disposeEvent: (() => void) | undefined
-    try {
-      disposeEvent = remoteEvents.$on('commands/change', () => { void load(++requestSeq.current) })
-    } catch {
-      // 轮询仍是重连和事件不可用时的兜底。
-    }
     return () => {
-      requestSeq.current += 1
-      clearInterval(timer)
+      refresh.current = undefined
       clearInterval(ticker)
-      disposeEvent?.()
+      feed.dispose()
     }
-  }, [load, remoteEvents])
+  }, [sessionId, orchestrator, remoteEvents])
 
   const tasksByConversation = useMemo(() => {
     const map = new Map<string, TaskSnapshot[]>()
@@ -151,7 +132,7 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
 
   // 制品点击反馈：成功/失败都给 toast，打开失败自动降级为在文件管理器中显示。
   const [toast, setToast] = useState<string>()
-  const toastTimer = useRef<ReturnType<typeof setTimeout>>()
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const showToast = useCallback((text: string) => {
     setToast(text)
     clearTimeout(toastTimer.current)
@@ -179,12 +160,13 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
   // 用户画勾/取消日程：走 RPC 持久化后立刻刷新看板（用户/Worker 双向同步同一张表）。
   const toggleSchedule = useCallback(async (schedule: ScheduleSnapshot) => {
     try {
-      await orchestrator.setScheduleStatus({ scheduleId: schedule.id, status: schedule.status === 'done' ? 'pending' : 'done' })
-      void load(++requestSeq.current)
+      const result = await orchestrator.setScheduleStatus({ scheduleId: schedule.id, status: schedule.status === 'done' ? 'pending' : 'done' })
+      if (!result.ok) throw new Error(result.error?.message ?? '未能保存日程')
+      void refresh.current?.()
     } catch (err) {
       showToast(`更新日程失败：${err instanceof Error ? err.message : String(err)}`)
     }
-  }, [orchestrator, load, showToast])
+  }, [orchestrator, showToast])
 
   const { CardDialog, RequestView } = interaction
   const dialog = questionDialog && <CardDialog

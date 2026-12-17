@@ -12,11 +12,7 @@ function scheduledMessage(scheduleIds: string[]) {
 }
 
 function createResult(callId: string, scheduleId?: string, isError = false) {
-  return { message: {
-    toolCallId: callId,
-    isError,
-    content: [{ type: 'text', text: scheduleId ? JSON.stringify({ id: scheduleId }) : '创建失败' }],
-  } }
+  return { exec: { callId, rootCallId: callId }, result: { isError, value: { id: scheduleId } } }
 }
 
 function doneTask(id: string, scheduleIds: string[] = []): TaskRecord {
@@ -40,7 +36,7 @@ function harness(initialTasks: TaskRecord[] = [doneTask('task-a', ['schedule-a']
   const tasks = new Map(initialTasks.map(task => [task.id, task]))
   const tables = { conversations, tasks, schedules: new Map() }
   const service = Object.create(OrchestratorService.prototype)
-  const scheduleList = vi.fn(async (): Promise<Array<{ id: string }>> => [])
+  const scheduleCatalog = vi.fn(async (): Promise<Array<{ id: string; status: string; target: { kind: string; sessionId?: string } }>> => [])
   Object.assign(service, {
     ready: Promise.resolve(), chain: Promise.resolve(),
     domain: { table: (name: keyof typeof tables) => ({
@@ -49,16 +45,16 @@ function harness(initialTasks: TaskRecord[] = [doneTask('task-a', ['schedule-a']
       put: async (id: string, value: never) => { tables[name].set(id, value) },
     }) },
     hostCtx: {
-      get: (name: string) => name === 'schedule' ? { list: scheduleList } : undefined,
+      get: (name: string) => name === 'schedule' ? { catalog: scheduleCatalog } : undefined,
       logger: { warn: vi.fn(), info: vi.fn() },
     },
-    workerCatalog: new WorkerCatalog(), activeScheduleIds: new Map(), pendingScheduleCalls: new Map(),
+    workerCatalog: new WorkerCatalog(), activeScheduleIds: new Map(),
     todoTimers: new Map(), pendingTodoSteps: new Map(),
     emitChanged: vi.fn(), deliverPendingTask: vi.fn(), queueScheduleMarkSync: vi.fn(),
   })
   const execution = workerExecutionFixture(service)
   const fire = (scheduleIds: string[]) => execution.schedule(scheduledMessage(scheduleIds))
-  return { service, ...execution, fire, conversation, conversations, tasks, scheduleList }
+  return { service, ...execution, fire, conversation, conversations, tasks, scheduleCatalog }
 }
 
 describe('schedule_create 与 Task 持久关联', () => {
@@ -72,7 +68,6 @@ describe('schedule_create 与 Task 持久关联', () => {
       await fixture.call('bindScheduleCreateResult', createResult(callId, scheduleId))
     }
     expect(fixture.tasks.get(task.id)?.scheduleIds).toEqual(['schedule-a', 'schedule-b'])
-    expect(fixture.service.pendingScheduleCalls.get('worker')?.size ?? 0).toBe(0)
   })
 
   it('创建失败不关联，turn/end 清理未返回的调用', async () => {
@@ -85,7 +80,6 @@ describe('schedule_create 与 Task 持久关联', () => {
     fixture.call('onWorkerSessionEvent', 'worker', { type: 'tool/call', data: { name: 'schedule_create', callId: 'orphan' } })
     await fixture.end()
     expect(fixture.tasks.get(task.id)?.scheduleIds).toEqual(['schedule-a'])
-    expect(fixture.service.pendingScheduleCalls.get('worker')?.size ?? 0).toBe(0)
   })
 
   it('定时轮次无活动 Task 时，新 schedule 关联回本轮唯一来源 Task', async () => {
@@ -156,7 +150,10 @@ describe('看板定时标记投影', () => {
   it('Task 只看自己的活动关联，Conversation 保留所有原生活动 schedule', async () => {
     const legacy = { ...doneTask('task-legacy'), scheduled: true }
     const fixture = harness([doneTask('task-a', ['schedule-a']), doneTask('task-b', ['schedule-b']), legacy])
-    fixture.scheduleList.mockResolvedValue([{ id: 'schedule-a' }, { id: 'unlinked' }])
+    fixture.scheduleCatalog.mockResolvedValue([...['schedule-a', 'unlinked'].map(id => ({ id, status: 'active', target: { kind: 'session', sessionId: 'worker' } })),
+      { id: 'schedule-b', status: 'active', target: { kind: 'session', sessionId: 'other' } },
+      { id: 'schedule-b', status: 'paused', target: { kind: 'session', sessionId: 'worker' } },
+      { id: 'schedule-b', status: 'active', target: { kind: 'new' } }])
     await fixture.call('syncScheduleMarks')
     let snapshot = fixture.call('snapshotFor', 'lead')
     expect(snapshot.conversations[0].hasActiveSchedule).toBe(true)
@@ -164,7 +161,7 @@ describe('看板定时标记投影', () => {
     expect(snapshot.tasks.find((task: TaskRecord) => task.id === 'task-b')?.hasActiveSchedule).toBe(false)
     expect(snapshot.tasks.find((task: TaskRecord) => task.id === 'task-legacy')?.hasActiveSchedule).toBe(false)
 
-    fixture.scheduleList.mockResolvedValue([])
+    fixture.scheduleCatalog.mockResolvedValue([])
     await fixture.call('syncScheduleMarks')
     snapshot = fixture.call('snapshotFor', 'lead')
     expect(snapshot.conversations[0].hasActiveSchedule).toBe(false)

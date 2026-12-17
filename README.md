@@ -1,111 +1,37 @@
 # DSH Orchestrator
 
-DSH 主控助理编排插件，也是一个开箱即用的个人助理能力包。Lead 主会话只负责理解需求、维护路由卡、派发任务和转述结果；持久子会话保存完整执行上下文，每次派发对应一条 TaskRun。
+`@cmjt/dsh-orchestrator` 为 DSH Web 提供主控助理、持久执行会话和任务看板。当前候选版本为 **0.4.1-alpha.7**，修正了 Lead 能力模块保存时的工具可用性检查，包含由已选 Skill 启用的 `skill` 工具。请在同一 profile 安装与宿主匹配的 Interaction Core。Node.js 要求 `^24.22.3 || >=26.13.1`。
 
-当前版本 **0.4.0**，包名为 **`@cmjt/dsh-orchestrator`**。与 Interaction Core 0.2.x 配套部署。现有 domain v3 的会话、任务和日程继续读取，旧问题与卡片按只读历史展示。
+DSH 的 manifest 兼容范围为 `>=0.3.0-rc.1 <0.4.0-0`，开发锁定 `0.3.0-rc.3`。已覆盖的宿主版本与实际部署版本见[部署与回滚](docs/deployment.md)。
 
-- [看板数据接口](docs/board-api.md)
-- [能力模块配置与 YAML 导入](docs/capability-modules.md)
-- [Web 部署与回滚](docs/deployment.md)
+- [能力模块配置与 YAML 接入](docs/capability-modules.md)
+- [看板及受管制品接口](docs/board-api.md)
+- [部署、隔离验收与回滚](docs/deployment.md)
 
-## 预设
+## 主控与执行
 
-- `may-orchestrator-lead` 使用固定继承工具 allowlist，自身安装 `orchestrator_dispatch`、`orchestrator_get` 和 Core 的 `request_user_input`。派发与路由查询仅在当前主控根预设可用，切换预设后自动撤销。文档修改、命令和技能使用交给 Worker。
-- `may-orchestrator-worker` 是与主会话同级的根会话，保留原生日程、工作区工具、子智能体和后台任务。通用提问使用 Core `request_user_input`，专用业务工具可直接调用 Core `ask`。
+安装后新会话默认使用「主控助理」预设 `may-orchestrator-lead`。Lead 通过 `orchestrator_dispatch` 后台派发，用 `orchestrator_get` 读取结果与进展。同一事项的追加和改单沿用原会话和工作区。首次派发为 Worker 创建小写短横线命名的独立工作目录，同名自动追加序号。
 
-内置及目录登记的 Worker 预设在独立使用和受管派发时装配 Core `create_ui`，通过 `skill` 加载 `genui`。通用执行的「生成式 UI」提示词由已启用的能力模块提供，停用后从后续推理移除。使用独立技能目录的预设自行装配 GenUI，同时管理自己的工具白名单。
+`may-orchestrator-worker`（通用执行）是独立的根会话，使用自己的工作区、任务历史和 DSH 原生日程。受管轮次使用 `task_running` 上报进展，`task_completed` 交付结果、文件和可选的 Core 展示卡，`task_failed` 报告失败。通用执行的 `task_todo` 维护需要用户本人推进的待办。手工消息和原生日程在 Worker 会话直接运行，专项工具在派发结束时撤回。
 
-派发尽量保留用户输入原文，仅补充执行所需且已确认的信息。宿主在任务原文后追加一句进展和结算提醒。独立工作区由运行时绑定。[Lead 固定提示词](prompts/lead.md)与[通用 Worker 固定提示词](prompts/worker.md)随插件分发。
+待答问题在 Worker 会话和看板显示，共享首份有效答案。用户停止或改单时撤销旧派发和待答。完成、失败以及用户手动停止默认通知 Lead，可在设置中按状态关闭，也可将派发设为静默。任务进展和结果始终保存在看板。
 
-下列专项工具仅向 Lead 派发的受管轮次开放。
+Lead 的固定清单约束继承工具，第三方在会话作用域直接注册的工具由宿主管理。受管的通用执行使用 `danger-full-access`。专用 Worker 沿用自身预设的工具、persona、模型与权限。[Lead 提示词](prompts/lead.md)与[通用执行提示词](prompts/worker.md)随插件分发。
 
-- `task_running`：进行中上报，可带 `header`（最多 8 个字的状态标题）与 `progressNote`（一句话进展）
-- `task_completed`：终态，必带 `result`，可附 `create_ui` 返回的 `uiRef` 和关键文件 `artifacts`。成功落盘后请求结束本轮。
-- `task_failed`：终态，必带 `error`，系统阻碍另加 `reasonCode`。成功落盘后请求结束本轮。
-- `task_todo`：**用户待办/日程**维护（需要用户本人推进的事），由 Worker 目录控制是否启用，内置 common 默认启用。新的放 `create`（title 必填，可加 startAt/endAt / remindAt / priority / links / attachments / contacts / location / remark），改的放 `update`（抄 id 标 done 或 cancelled 作废）；日程主会话 scope 独立成表，`conversationId` 归属回链，代办/修改都派回所属子会话处理。看板会话卡片上以日程框展示、用户可画勾。
+## 看板与设置
 
-- `input_required` 只表示需要用户回复/选择，或需要用户接管浏览器、系统安全界面。
-- `failed` 既表示普通失败，也表示权限、配置、依赖、网络、资源、运行时等系统阻碍；系统阻碍用 `reasonCode` 标记，便于重派。
-- Worker 主动上报 `failed` 时只结束本次任务，持久子会话仍可复用；只有子会话启动/崩溃等 Host 级致命错误才会让 Conversation 进入 failed。
-- 安装 bundle 后，新会话自动使用 `may-orchestrator-lead` 预设，不需要手动修改模型或 DSH 配置文件；用户仍可在 DSH 界面主动切换其他预设。
+成功派发后，Lead 顶部出现「任务看板」入口。会话页展示进度、待答、日程、历史结果与制品，可直接打开子会话。日程页提供支持跨天事件的月历和「未安排」分组。两页都可以勾选用户日程。需要助理到点执行时，使用 Worker 的原生日程工具。
 
-## 个人助理能力包
+「插件 → 内置插件配置 → 主控模式」可以设置通用执行默认模型和推理强度、结算通知，以及 Lead 与通用执行各自可用的工具、Skill 和提示词。现有 Worker 保持原模型，目录确认原模型失效后才重选。能力可以手工配置、导入 YAML，或随配套插件提供。[配置和准入规则](docs/capability-modules.md)。
 
-Web 部署使用以下能力：
+## 专用 Worker 接入
 
-- `dsh-interaction-core@^0.2.0`：独立安装的配套插件，负责问答、媒体、GenUI 和只读展示授权。随包能力模板以配套归档实际包含的 YAML 为准。
-- `@fullcalendar/react@7.1.5`：日程页的 Breezy / Indigo 月历与跨天色条布局；React 运行时使用宿主，日历与样式内联进 client bundle。
+在 Host 设置的 `workers` 中登记已加载的根会话预设。每项提供 `type`、`preset`，以及可选的 `description`、`enabled`（默认开启）、`taskTodo`（默认关闭）。停用目录项会保留既有会话和工作区。重开同一预设后可继续派发。
 
-内置 common 使用 `danger-full-access`，Lead 文件工具继续遵守会话沙箱。Lead 的固定清单只限制继承工具，第三方在会话作用域直接注册的能力由宿主控制。
-
-## Worker 目录（Alpha）
-
-`orchestrator_dispatch.type` 省略时，新建使用内置 `common`，复用沿用当前绑定。Conversation 保存 `type` 和 `preset`。既有 domain v3 的 `general` 和缺字段记录按 `common` 读取。
-
-在插件 Host 配置的 `workers` 数组登记已加载的专用根会话预设。每项提供 `type`、`preset`，可选 `description`、`enabled`（默认开启）和 `taskTodo`（专用 Worker 默认关闭）。失效、停用、冲突或已改绑的预设拒绝派发。专用 Worker 沿用自己预设的 persona、模型和权限。
-
-临时停用 Worker 目录项会保留已有会话和工作区。同一预设重新启用后，可继续沿用原会话派发。
-
-专项工具和「任务上报」提示词随可信的 Lead 派发轮次一起开放。上报规则逐项对应当前可用工具，「用户待办和日程」小节随 `task_todo` 一起生效。轮次切换时移除失效的提示词。独立会话、手工追加和原生定时触发按 Worker 预设直接运行。Lead 在每次推理前刷新宿主当前可用的预设目录。
-
-## 能力模块
-
-在「插件 → 内置插件配置 → 主控模式 → 能力模块」添加模块或导入 YAML。Lead 和通用执行可以分别启用一套工具、Skill 和提示词。字段和 Standard 接入要求见[能力模块](docs/capability-modules.md)。
-
-## 工作方式
-
-- Lead 的运行时上下文提供实时 roster、可派发的 Worker 类型和模块能力描述。roster 包含 conversationId、类型、状态和创建/更新时间。同一事项的追问、改单和继续推进复用原会话。同类但目标各异的事项分别新建子会话。用户指代的历史任务（如“上周那个”）按主题与时间对号。
-- `orchestrator_dispatch` 新建 Conversation，或向已有持久子会话排队新 TaskRun。改动活动任务时，Host 串行记录旧任务中断和新任务绑定，撤销旧执行，再把新需求排入同一个子会话。
-- 用户在子会话中手动停止执行时，活动任务进入 `interrupted`（非失败），工作流回到 idle，并向主会话投递中断通知：Lead 据此简短告知用户并询问继续、改需求还是放弃，答复仍复用同一工作流。
-- 通用执行使用完整的独立提示词，保留 AGENTS、工作目录与会话权限等内置上下文。扩展工作流说明随获准的 Skill 加载。
-- Lead 派发的 Worker 通过 Core 提问时，原工具步骤与看板共用同一个请求。首份有效答案恢复原调用，看板只关闭该请求的弹框。Lead 自己的提问在 Lead 会话显示。
-- Worker 多步骤任务继续使用内置 `todo_write`；Host 监听子会话的 `todo/write` 事件（约 350ms 合并）并自动同步到 TaskRun 的步骤进度，任务看板会实时显示 `✓/▶/○` 与 `已完成/总数`。Worker 不需要为每个 todo 变化调用状态上报，todo 全完成也不会自动结束任务，终态仍以 `task_completed`/`task_failed` 为准。
-- 新建 Worker 会在当前主工作区下获得独立工作目录：派发时必须提供 `workspaceName`（英文小写短横线 slug，如 `daily-news`，正则 `^[a-z0-9][a-z0-9-]{0,79}$`；同名冲突自动递增 `-2`、`-3`）。复用已有子会话时继续使用原目录，无需再传。
-- `dispatch` 一律后台派发，不阻塞主对话；需要了解进展时由 Lead 主动调用 `orchestrator_get` 查询。静默后台任务可设 `silent: true`：终态（含失败）完全不向主会话投递，Lead 不跟进，看板仍显示状态并带“静默”徽标。
-- 完成、失败或被用户手动停止后通过持久 outbox 唤醒 Lead；`input_required` 由看板 + 子会话双入口问题卡承载，不唤醒主会话；改单接管和普通重启中断的旧任务不产生通知。
-- **Worker 默认模型（设置页）**：在「主控模式」中可从 DSH 实时模型目录选择 provider/model ID 与推理强度；默认留空并继承主会话。仅适用于内置 common；已有 common 保持原模型，目录明确标记原模型失效时才按“默认设置 → Lead 当前选择 → 全局默认”重选，不重建会话。
-- **终态投递开关（设置页）**：插件 → 内置插件配置 → 主控模式，可按状态（completed / failed / interrupted）勾选是否向主会话投递终态消息；默认全部开启。input_required 不参与投递（问题卡只在看板 + 子会话渲染）。改动即时生效。投递只决定“消息是否唤醒主会话回应”：上报的状态与进展总是持久化，roster 与看板照常实时更新——这与 `silent` 的分界一致（silent 是整个会话不投，开关是按状态不投）。关闭期间产生的终态不补投。
-- Lead 依据 Worker 的 `task.result` 转述结果，保留包含 `uiRef` 的围栏。`task.artifacts` 路径自动带工作区前缀，供 `present` 交付制品。
-- 原生定时任务仍由 Worker 的 schedule 工具创建和触发。Host 将派发中创建的 schedule 关联到本次 Task，定时轮次衍生的 schedule 只关联可唯一定位的来源 Task。定时触发独立执行，并在 Worker 会话报告结果。原生活动 schedule 仍驱动任务和会话的时钟徽标。
-- 等待用户作答期间，手动停止、改单、工具取消和服务卸载会清理等待；已取消请求晚到的答案不会答入后续提问。
-- 重启后恢复看板；普通未完成任务（queued / running / input_required）标记 interrupted，工作流回 idle；无法确认持久化状态时标记 failed 并带 runtime 原因；未投递的后台终态会重试唤醒 Lead。
-- 日程变更整批完成归属和时间一致性校验后才开始写入，校验失败不写入任何日程；存储没有跨记录事务，I/O 失败仍可能部分落盘。
-
-## Web 看板
-
-主控模式成功派发首个任务后，右侧任务看板会自动打开，并在会话顶部显示「任务看板」入口。此后每次新建任务或向已有子会话派发新任务，都会打开看板并切到会话页。重新打开已有派发记录的主控会话时，可从顶部入口手动打开。右侧栏按子会话展示以下信息。
-
-- **会话卡片**：状态徽标、静默 / 定时 / dsh-ui 卡片徽标、独立工作区名、任务时间线；支持折叠；折叠态保留问题卡与日程，运行中的会话高亮并带柔光扫过动效。任务新进入待操作时，看板未展开会自动打开并高亮目标会话与任务；已经查看看板时只高亮，不重复聚焦。completed 任务可展开查看 Core 展示卡。每轮任务脚注自动展示实际传入模型与上游返回模型（路由不一致时合并显示），不增加 Worker 上报负担。看板提供**会话 / 日程**双页签：日程页使用 FullCalendar Breezy 月历（周一起始、P0–P3 优先级色条、跨天连续展示与跨周续接、过期未完成置顶）；无 startAt 的待办集中在底部“未安排”分组，按优先级与创建时间排序，停留在日程页时任务更新会在会话页签亮起未读点，切回即清除。
-- **用户日程框**：位于工作区行上方、折叠也显示；用户可画勾/取消（经 `setScheduleStatus` 持久化并让子会话在后续派发/工具结果中知情），已完成灰显划线保留，Worker 作废的日程带"已作废"胶囊不可勾；每条日程带优先级胶囊（P0 红 / P1 橙 / P2 黄 / P3 绿，默认 P3），时间窗/提醒时间渲染为胶囊（`remindAt` 是供 App 使用的元数据，本插件不据此发到点通知），点击日程行展开详情（备注/链接/附件/联系人/地点）。
-- **任务框**：把多轮任务圈起来，默认只显示最新一轮，可展开全部。任务行含状态徽标、精简主题、实时步骤进度（✓/● 框选清单）、加粗 `header` + 一句话进展（运行中带扫光动效）、创建时间与实时耗时；“展开详情”含完整结果/错误、作答留痕、可点击打开的制品文件与同步状态。
-- 点击“打开子会话”可查看完整子会话（Worker 是与主会话同级的一等会话）。除日程画勾和问题卡作答外看板只读。
-
-会话页与日程页共用日程行，两页都显示 P0–P3 优先级胶囊。
-
-## 分发安装
-
-要求接收方已安装 DSH `0.2.2-rc.1` 或更高版本，并且使用 Web profile。
-
-先备份 Web profile 和编排存储，再按顺序安装两个插件。
-
-```sh
-dsh plugin --profile web add dsh-interaction-core@0.2.0 --registry http://36.138.53.195:4873/
-dsh plugin --profile web add @cmjt/dsh-orchestrator@0.4.0 --registry http://36.138.53.195:4873/
-```
-
-也可从各自的 GitHub Release 下载配套 tgz，并使用绝对路径安装。升级和回滚步骤见[部署文档](docs/deployment.md)。
+新派发省略 `type` 时使用内置 `common`，复用时沿用持久绑定。派发验证目录、会话记录和实际挂载的预设。专用业务工具可使用 Core `ask` 提问，也可登记待 Lead 呈现的制品。[制品登记与确认协议](docs/board-api.md#受管制品的交付动作)。
 
 ## 本地开发
 
-```sh
-pnpm install
-pnpm build
-pnpm test
-pnpm typecheck
-pnpm verify:packaging
-pnpm pack:dry
-```
+`pnpm install` 后运行 `pnpm typecheck`、`pnpm test` 和 `pnpm pack:dist`。Web 验收复用 DSH Web、插件的生产看板与设置入口，可使用独立 profile 和确定性模型回包。[验收步骤](docs/deployment.md#web-验收)。
 
-## 存储
-
-插件使用 `storageDomain` 的 `orchestrator` v3 domain，采用 per-record 布局，位于 `~/.dsh/storages/orchestrator/`，包含 `conversations`、`tasks`、`schedules` 三张表。完整子会话 transcript 仍由 DSH Session 持久化保存，插件保存路由摘要、任务状态和日程。
+编排存储为 `~/.dsh/storages/orchestrator/` 下的 domain v3，采用 per-record 布局，分别存储子会话、任务和日程。旧 v3 的问题、答案和卡片继续可读。完整会话由 DSH Session 持久化。升级前按部署文档备份。
