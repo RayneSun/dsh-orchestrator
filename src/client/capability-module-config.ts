@@ -13,8 +13,8 @@ export type ModuleDraft = {
 }
 
 export type ModuleConfig = { capabilityModules?: ModuleDocument[] | null; workerModules?: WorkerModules }
-export type ModuleEdit = { previous?: ConfiguredModule; next: ConfiguredModule }
-  | { previous: ConfiguredModule; next?: undefined }
+export type ModuleEdit = { previous?: ConfiguredModule; next: ConfiguredModule; fromBundleDefault?: boolean }
+  | { previous: ConfiguredModule; next?: undefined; fromBundleDefault?: never }
 
 export const names = (input: string) => [...new Set(input.split(/[\s,，]+/u).filter(Boolean))]
 
@@ -41,10 +41,10 @@ export function parseModuleDraft(draft: ModuleDraft): ConfiguredModule {
 const moduleDocument = ({ module, enabled, source }: ConfiguredModule): ModuleDocument =>
   ({ yaml: moduleYaml(module), enabled, ...(source && { source }) })
 
-export function applyModuleEdit(config: ModuleConfig | undefined, { previous, next }: ModuleEdit): ModuleDocument[] {
+export function applyModuleEdit(config: ModuleConfig | undefined, { previous, next, fromBundleDefault }: ModuleEdit): ModuleDocument[] {
   const modules = configuredModules(config?.capabilityModules, config?.workerModules)
   const index = modules.findIndex(({ module }) => module.name === previous?.module.name)
-  if (previous && JSON.stringify(modules[index]) !== JSON.stringify(previous)) {
+  if (fromBundleDefault ? index >= 0 : previous && JSON.stringify(modules[index]) !== JSON.stringify(previous)) {
     throw new Error('该模块已在其他地方修改或删除，请重新打开设置后再试。')
   }
   if (previous?.source && next && (next.source !== previous.source || next.module.name !== previous.module.name)) {
@@ -55,7 +55,9 @@ export function applyModuleEdit(config: ModuleConfig | undefined, { previous, ne
   }
   const documents = config?.capabilityModules ? migrateModuleDocuments(config.capabilityModules) : modules.map(moduleDocument)
   if (next && index < 0) documents.push(moduleDocument(next))
-  else if (next) documents[index] = moduleDocument(next)
+  else if (next) documents[index] = previous?.source === next.source && JSON.stringify(previous?.module) === JSON.stringify(next.module)
+    ? { ...documents[index], enabled: next.enabled }
+    : moduleDocument(next)
   else documents.splice(index, 1)
   return documents
 }

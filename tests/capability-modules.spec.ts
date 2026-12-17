@@ -52,7 +52,7 @@ it('从启动和重载后的 bundle 清单发现模块，跳过非选定插件�
   }
 })
 
-it('模块按预设装配，关闭配套或停用来源后撤回工具、Skill 和提示词', async () => {
+it('随包模块默认按预设装配，关闭配套或停用来源后撤回工具、Skill 和提示词', async () => {
   const f = await agentSurface()
   const { core } = interactionFixture()
   const standard = {}
@@ -79,7 +79,7 @@ targets:
     context: '# 执行写入'
 `
   const bundled = [parseModuleYaml(yaml)]
-  let documents: ModuleDocument[] = [{ yaml, enabled: ['lead', 'worker'], source: 'bundle' }]
+  let documents: ModuleDocument[] = []
   let leadPreset = LEAD_PRESET
   const availableSkills = ({ scope }: { scope?: unknown } = {}) => scope === standard ? [read, write] : []
   const service: OrchestratorService = Object.assign(Object.create(OrchestratorService.prototype), {
@@ -193,11 +193,16 @@ targets:
     service['bundledModules'] = bundled
     f.ctx.emit('orchestrator/bundle-modules-changed')
     await expect.poll(async () => (await step(worker, 4)).tools).toContain('memory_write')
+    expect((await step(f.agent, 3)).tools).not.toContain('memory_search')
+
+    documents = []
+    f.ctx.emit('loader/volatile-update', [['capabilityModules']])
+    await expect.poll(async () => (await step(f.agent, 4)).tools).toContain('memory_search')
 
     saveLeadContext()
     leadPreset = 'standard'
     await service['configureAgent'](f.agent)
-    await step(f.agent, 3)
+    await step(f.agent, 5)
     expect(JSON.stringify(leadSession.deriveMessages())).not.toContain('主控查询')
   } finally {
     await service['resetInstalled'](String(worker.session.id))

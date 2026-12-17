@@ -120,7 +120,7 @@ class SettingsCardController {
       }))
       if (problems.some(Boolean)) return problems.filter(Boolean).join('。')
       const accepted = await this.scope.mutate([{ op: 'set', path: [capabilityModulesKey], value: documents }], revision)
-      if (!accepted) return '本次修改未保存，已保留你的编辑，请重试。'
+      if (!accepted) return '本次修改未保存，请重试。'
     } catch (error) {
       return error instanceof Error ? error.message : '暂时无法修改模块，请重试。'
     } finally {

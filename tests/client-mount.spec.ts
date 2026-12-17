@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { apply } from '../src/client/index.tsx'
-import { configuredModules, type ModuleDocument } from '../src/workers/modules.ts'
+import { configuredModules, parseModuleYaml, withBundleModules, type ModuleDocument } from '../src/workers/modules.ts'
 
 function createHarness() {
   const snapshot = vi.fn(async () => ({ ok: true as const, value: { conversations: [], tasks: [] } }))
@@ -130,18 +130,37 @@ describe('client orchestrator mount', () => {
 
   it('首次保存随包模块时记录其来源，并允许删除本地配置', async () => {
     const harness = createHarness()
-    const yaml = 'schemaVersion: 1\nname: "@example/notes"\ntargets: { worker: { tools: [read] } }\n'
+    const yaml = 'schemaVersion: 1\nname: "@example/notes"\ntargets: { lead: { tools: [read] }, worker: { tools: [notes_read] } }\n'
     await apply(harness.root)
     const { updateModule } = harness.entries.find(entry => entry.name === 'plugins.item')!.options.inject()
-    const [next] = configuredModules([{ yaml, enabled: ['worker'], source: 'bundle' }])
-    expect(await updateModule({ next })).toBeUndefined()
+    const [previous] = withBundleModules([], [parseModuleYaml(yaml)])
+    expect(previous.enabled).toEqual(['lead', 'worker'])
+    const next = { ...previous, enabled: ['worker'] }
+    const toggle = { previous, next, fromBundleDefault: true }
+    expect(await updateModule(toggle)).toBeUndefined()
+    expect(harness.checkWorkerTools).not.toHaveBeenCalled()
     const [[{ value }]] = harness.mutate.mock.calls[0]
     expect(value[0].source).toBe('bundle')
     expect(configuredModules(value)).toEqual([next])
     harness.getSnapshot.mockReturnValue({ value: { capabilityModules: value }, revision: 2 })
-    expect(await updateModule({ next })).toContain('模块名称重复')
+    expect(await updateModule(toggle)).toContain('已在其他地方修改')
     expect(harness.mutate).toHaveBeenCalledOnce()
     expect(await updateModule({ previous: next })).toBeUndefined()
     expect(harness.mutate).toHaveBeenLastCalledWith([{ op: 'set', path: ['capabilityModules'], value: [] }], 2)
+  })
+
+  it('立即保存已有配套的开关时保留原 YAML，保存失败时允许重试', async () => {
+    const harness = createHarness()
+    const document = { yaml: '# 手工注释\nschemaVersion: 1\nname: notes\ntargets: { worker: { tools: [read] } }\n', enabled: [] }
+    harness.getSnapshot.mockReturnValue({ value: { capabilityModules: [document] }, revision: 2 })
+    await apply(harness.root)
+    const { updateModule } = harness.entries.find(entry => entry.name === 'plugins.item')!.options.inject()
+    const [previous] = configuredModules([document])
+    const edit = { previous, next: { ...previous, enabled: ['worker'] } }
+    harness.mutate.mockResolvedValueOnce(false)
+    expect(await updateModule(edit)).toContain('本次修改未保存')
+    expect(await updateModule(edit)).toBeUndefined()
+    expect(harness.checkWorkerTools).toHaveBeenLastCalledWith({ target: 'worker', tools: ['read'] })
+    expect(harness.mutate).toHaveBeenLastCalledWith([{ op: 'set', path: ['capabilityModules'], value: [{ ...document, enabled: ['worker'] }] }], 2)
   })
 })

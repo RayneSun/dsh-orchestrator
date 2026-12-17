@@ -92,7 +92,7 @@ npm pack --pack-destination dist
 - 终态投递（delivery outbox）由状态机在迁移时统一挂起，**不要**在创建任务或别处预挂 `delivery: pending`（否则看板对运行中任务误报"同步中"）。
 - **终态投递开关**：`OrchestratorService.static Config`（schemastery）声明 3 个 volatile 布尔（deliverOnCompleted/Failed/Interrupted，默认全部 true；input_required 恒不投递，无对应开关或死字段）。volatile 改动经 loader `_commitVolatile` 即时生效、不重启 fiber；服务构造器第二参数接收 volatile 引用（`.get()` 实时读）。判定收敛在纯函数 `deliveryEnabledFor(toggles, status)` 与 `gateTaskDelivery(task, toggles)`（state-machine.ts），挂接点：reportFromWorker 两处 transitionTask 后、onWorkerTurnEnd（manual_stop/failed）、failLaunch、deliverPendingTask 兜底（关闭时清掉存量 pending，不补投）。语义分界：开关只影响"消息是否回投主会话"，上报的状态与进展总是持久化并更新 roster/看板——silent 是整会话不投，开关是按状态不投。
 - **Worker 默认模型**：Config 另有 volatile `workerProvider/workerModel/workerReasoningEffort`（空串=未设置）；设置卡片从 `remote.session.modelCatalog()` 渲染模型与推理强度下拉框。新 common Worker 优先使用目录中可用的默认设置，否则沿用 Lead pending → 最近请求头 → 全局默认；旧 common Worker 仅在原模型明确不在目录时通过 `agent.model.current()/select()` 检查/重选，目录查询失败不乱切换，也不重建会话。
-- **设置页（客户端）**：`src/client/settings-card.tsx` 注册 `plugins.item` 槽，入口为插件 → 内置插件配置 → 主控模式。设置命名空间为 `may-dsh-orchestrator`。每张能力模块卡独立暂存，保存或确认删除时将该项合并到带版本校验的当前配置。默认模型和通知共用单独的设置表单。`@deepseek-ai/dsh-client-ui-primitives` 和 `dsh-client-store` 由 ModuleLoader 提供，`dsh.client.immediately: true` 保证插件管理页打开时槽位已注册。
+- **设置页（客户端）**：`src/client/settings-card.tsx` 注册 `plugins.item` 槽，入口为插件 → 内置插件配置 → 主控模式。设置命名空间为 `may-dsh-orchestrator`。随包模块默认启用所有已声明的配套。现有配套的开关立即保存，字段编辑单独暂存，二者都用版本校验合并当前配置。默认模型和通知共用单独的设置表单。`@deepseek-ai/dsh-client-ui-primitives` 和 `dsh-client-store` 由 ModuleLoader 提供，`dsh.client.immediately: true` 保证插件管理页打开时槽位已注册。
 - 状态修改走 `service.serialize()` 串行链。改单依次写入后继 Task、旧 Task 和 Conversation 的 `activeTaskId`，随后撤销旧执行并注入新需求。可恢复写入失败时补偿已写的 Task。三笔写入分属不同记录，进程崩溃由启动恢复处理。
 
 ### Worker 会话生命周期（根会话，0.3.2 起）

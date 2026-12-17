@@ -90,6 +90,16 @@ export function configuredModules(documents: readonly ModuleDocument[] | null | 
   })
 }
 
+export function declaredModuleRoles(module: CapabilityModule): ModuleRole[] {
+  return moduleRoles.filter(role => module.targets[role] !== undefined)
+}
+
+export function withBundleModules(saved: readonly ConfiguredModule[], bundled: readonly CapabilityModule[] = []): ConfiguredModule[] {
+  const savedNames = new Set(saved.map(({ module }) => module.name))
+  return [...saved, ...bundled.filter(module => !savedNames.has(module.name))
+    .map(module => ({ module, enabled: declaredModuleRoles(module), source: 'bundle' as const }))]
+}
+
 export function moduleTargets(modules: readonly ConfiguredModule[], role: ModuleRole): ModuleTarget[] {
   return modules.flatMap(({ module, enabled }) => enabled.includes(role) ? [module.targets[role]!] : [])
 }

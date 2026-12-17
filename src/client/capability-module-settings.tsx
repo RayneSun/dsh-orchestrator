@@ -1,7 +1,7 @@
 import React from 'react'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { CapabilityCatalog } from '../remote.ts'
-import { configuredModules, moduleRoles, parseModuleYaml, type ConfiguredModule, type ModuleRole } from '../workers/modules.ts'
+import { configuredModules, declaredModuleRoles, moduleRoles, parseModuleYaml, withBundleModules, type ConfiguredModule, type ModuleRole } from '../workers/modules.ts'
 import { moduleDraft, names, parseModuleDraft, type ModuleConfig, type ModuleDraft, type ModuleEdit } from './capability-module-config.ts'
 
 const labels: Record<ModuleRole, string> = { lead: 'Lead', worker: '通用执行' }
@@ -126,8 +126,9 @@ function TargetEditor({ target, catalog, onChange }: {
   </div>
 }
 
-function ModuleCard({ saved, initial, catalog, bundleAvailable, onApply, onRemove }: {
+function ModuleCard({ saved, template, initial, catalog, bundleAvailable, onApply, onRemove }: {
   saved?: ConfiguredModule
+  template?: ConfiguredModule
   initial: ModuleDraft
   catalog?: CapabilityCatalog
   bundleAvailable?: boolean
@@ -135,20 +136,28 @@ function ModuleCard({ saved, initial, catalog, bundleAvailable, onApply, onRemov
   onRemove?(): void
 }) {
   const id = React.useId()
-  const [draft, setDraft] = React.useState<{ value: ModuleDraft; previous?: ConfiguredModule }>()
+  const [draft, setDraft] = React.useState<{ value: ModuleDraft; baseline?: ConfiguredModule; fromBundleDefault: boolean }>()
   const [open, setOpen] = React.useState(!saved && !initial.source)
   const [role, setRole] = React.useState<ModuleRole>(initial.targets.worker ? 'worker' : 'lead')
   const [confirm, setConfirm] = React.useState(false)
-  const [pending, setPending] = React.useState<'save' | 'delete'>()
+  const [pending, setPending] = React.useState<'save' | 'delete' | 'toggle'>()
   const [message, setMessage] = React.useState('')
   const deleteButton = React.useRef<HTMLButtonElement>(null)
   const value = draft?.value ?? initial
   const target = value.targets[role]
   const dirty = !saved && !initial.source || !!draft && JSON.stringify(value) !== JSON.stringify(initial)
+  const current = saved ?? template
+  const baseline = draft ? draft.baseline : current
+  const fromBundleDefault = draft?.fromBundleDefault ?? !!template
 
   function update(patch: Partial<ModuleDraft>) {
     setMessage('')
-    setDraft(before => ({ value: { ...(before?.value ?? initial), ...patch }, previous: before ? before.previous : saved }))
+    setDraft(before => ({
+      baseline: current,
+      fromBundleDefault: !!template,
+      ...before,
+      value: { ...(before?.value ?? initial), ...patch },
+    }))
   }
 
   function toggleEditor() {
@@ -156,15 +165,50 @@ function ModuleCard({ saved, initial, catalog, bundleAvailable, onApply, onRemov
     setOpen(!open)
   }
 
+  async function save(next: ConfiguredModule) {
+    if (fromBundleDefault && !saved && JSON.stringify(baseline) !== JSON.stringify(template)) {
+      return '插件模板已更新，请重新打开设置后再试。'
+    }
+    return onApply({ previous: baseline, next, fromBundleDefault })
+  }
+
+  async function toggleRole(item: ModuleRole, enabled: boolean) {
+    const setRoleEnabled = (roles: readonly ModuleRole[]) =>
+      moduleRoles.filter(role => role === item ? enabled : roles.includes(role))
+    if (!baseline?.module.targets[item]) {
+      if (current?.module.targets[item]) {
+        setMessage('该配套已在其他地方修改，请重新打开设置后再试。')
+        return
+      }
+      update({ enabled: setRoleEnabled(value.enabled) })
+      return
+    }
+    setMessage('')
+    setPending('toggle')
+    try {
+      const next = { ...baseline, enabled: setRoleEnabled(baseline.enabled) }
+      const error = await save(next)
+      if (error) { setMessage(error); return }
+      setDraft(before => before && {
+        value: before.value.targets[item] ? { ...before.value, enabled: setRoleEnabled(before.value.enabled) } : before.value,
+        baseline: next,
+        fromBundleDefault: false,
+      })
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '本次修改未保存，请重试。')
+    } finally {
+      setPending(undefined)
+    }
+  }
+
   async function apply(removing: boolean) {
     if (removing && !saved) { onRemove?.(); return }
     setMessage('')
     setPending(removing ? 'delete' : 'save')
     try {
-      const previous = draft ? draft.previous : saved
       const error = removing
-        ? previous ? await onApply({ previous }) : '该模块已在其他地方保存，请重新打开设置后再试。'
-        : await onApply({ previous, next: parseModuleDraft(value) })
+        ? baseline && !fromBundleDefault ? await onApply({ previous: baseline }) : '该模块已在其他地方保存，请重新打开设置后再试。'
+        : await save(parseModuleDraft(value))
       if (error) { setMessage(error); return }
       setDraft(undefined)
       setConfirm(false)
@@ -183,17 +227,19 @@ function ModuleCard({ saved, initial, catalog, bundleAvailable, onApply, onRemov
         <div className="dsho-module-meta">
           {value.description && <p>{value.description}</p>}
           {value.source && <p>{bundleAvailable === false ? '插件未启用或不可用' : '来自插件'}</p>}
-          <span className="dsho-module-status" role="status">{dirty ? '未保存' : ''}</span>
+          <span className="dsho-module-status" role="status">{pending === 'toggle' ? '保存中…' : dirty ? '未保存' : ''}</span>
         </div>
       </div>
       <div className="dsho-module-actions" role="group" aria-label="启用配套">
-        {moduleRoles.map(item => <div className="dsho-module-toggle" key={item}>
-          <Switch checked={value.enabled.includes(item) && bundleAvailable !== false}
-            disabled={!value.targets[item] || !!pending || !!value.source && bundleAvailable !== true}
-            label={`启用 ${labels[item]} 配套`} onChange={(enabled: boolean) =>
-              update({ enabled: enabled ? [...value.enabled, item] : value.enabled.filter(role => role !== item) })} />
-          <span aria-hidden="true">{labels[item]}</span>
-        </div>)}
+        {moduleRoles.map(item => {
+          const applied = current?.module.targets[item] ? current : undefined
+          return <div className="dsho-module-toggle" key={item}>
+            <Switch checked={(applied?.enabled ?? value.enabled).includes(item) && bundleAvailable !== false}
+              disabled={(!applied && !value.targets[item]) || !!pending || !!value.source && bundleAvailable !== true}
+              label={`启用 ${labels[item]} 配套`} onChange={(enabled: boolean) => { void toggleRole(item, enabled) }} />
+            <span aria-hidden="true">{labels[item]}</span>
+          </div>
+        })}
         <button type="button" className="dsho-settings-button dsho-module-quiet dsho-module-disclosure" aria-expanded={open}
           aria-controls={`${id}-editor`} onClick={toggleEditor}>{open ? '收起' : '展开'}</button>
       </div>
@@ -291,7 +337,7 @@ export function CapabilityModuleSettings({ config, disabled, loadCatalog, subscr
     try {
       const module = parseModuleYaml(await file.text())
       if (savedByName.has(module.name) || bundledNames.has(module.name)) throw new Error(`模块已在列表中：${module.name}`)
-      append(moduleDraft({ module, enabled: [] }))
+      append(moduleDraft({ module, enabled: declaredModuleRoles(module) }))
     } catch (error) { setMessage(error instanceof Error ? error.message : 'YAML 导入失败') }
     finally { setImporting(false) }
   }
@@ -299,9 +345,7 @@ export function CapabilityModuleSettings({ config, disabled, loadCatalog, subscr
   const savedByName = new Map(saved.map(item => [item.module.name, item]))
   const bundled = catalog?.modules ?? []
   const bundledNames = new Set(bundled.map(module => module.name))
-  const rows: ConfiguredModule[] = [...saved,
-    ...bundled.filter(module => !savedByName.has(module.name))
-      .map(module => ({ module, enabled: [], source: 'bundle' as const }))]
+  const rows = withBundleModules(saved, bundled)
   const card = { catalog, onApply }
   return <fieldset className="dsho-settings-section dsho-capability-modules" disabled={disabled || importing}>
     <div className="dsho-settings-heading">
@@ -313,6 +357,7 @@ export function CapabilityModuleSettings({ config, disabled, loadCatalog, subscr
       </div>
     </div>
     {rows.map(item => <ModuleCard key={item.module.name} saved={savedByName.get(item.module.name)}
+      template={savedByName.has(item.module.name) ? undefined : item}
       initial={moduleDraft(item)} bundleAvailable={item.source && catalog ? bundledNames.has(item.module.name) : undefined} {...card} />)}
     {additions.map(({ id, initial }) => <ModuleCard key={id} initial={initial} {...card}
       onRemove={() => setAdditions(rows => rows.filter(row => row.id !== id))} />)}

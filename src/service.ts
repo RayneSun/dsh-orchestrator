@@ -32,7 +32,7 @@ import { isWorkerToolForbidden } from './worker-policy.ts'
 import { installLeadToolPolicy, leadToolAllowList } from './lead-policy.ts'
 import { COMMON_WORKER, WORKER_PRESET, WorkerCatalog, workerTypePattern, type WorkerBinding, type WorkerDefinition } from './workers/catalog.ts'
 import { commonWorkerAllowlist, installCommonWorkerPolicy, installSkillHistoryPolicy, permitsCommonWorkerTool } from './workers/common-policy.ts'
-import { capabilityToolName, capabilitySkillName, capabilityModulesChanged, configuredModules, moduleTargets, type CapabilityModule, type ModuleDocument, type ModuleRole, type WorkerModules } from './workers/modules.ts'
+import { capabilityToolName, capabilitySkillName, capabilityModulesChanged, configuredModules, moduleTargets, withBundleModules, type CapabilityModule, type ModuleDocument, type ModuleRole, type WorkerModules } from './workers/modules.ts'
 import { discoverBundleModules } from './workers/bundle-modules.ts'
 import { filteredModuleSkills, type SkillRegistry } from './workers/skills.ts'
 import { registerModuleContext, skillLookup } from './workers/module-context.ts'
@@ -606,8 +606,9 @@ export class OrchestratorService extends TypertRemoteService {
     const legacy = documents === undefined ? this.configRefs?.workerModules?.get() : undefined
     const bundled = this.bundledModules
     if (!this.cachedModules || this.cachedModules.documents !== documents || this.cachedModules.legacy !== legacy || this.cachedModules.bundled !== bundled) {
-      const modules = configuredModules(documents, legacy)
+      const saved = configuredModules(documents, legacy)
         .filter(({ module, source }) => source !== 'bundle' || bundled?.some(item => item.name === module.name))
+      const modules = withBundleModules(saved, bundled)
       this.cachedModules = { documents, legacy, bundled, modules, worker: commonWorkerAllowlist(moduleTargets(modules, 'worker')) }
     }
     return this.cachedModules
