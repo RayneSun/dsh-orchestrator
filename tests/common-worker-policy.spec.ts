@@ -6,7 +6,7 @@ import { apply as applyRuntime } from '../src/workers/preset-runtime.ts'
 import { applyModuleEdit, moduleDraft, parseModuleDraft, toolsToCheck } from '../src/client/capability-module-config.ts'
 import { createScope, scopeParentOf } from '@deepseek-ai/dsh-scope'
 import { installStandardTools } from '../src/workers/standard-capabilities.ts'
-import { WORKER_PRESET, WorkerCatalog } from '../src/workers/catalog.ts'
+import { LEAD_PRESET, WORKER_PRESET, WorkerCatalog } from '../src/workers/catalog.ts'
 import { configuredModules, moduleYaml, parseModuleYaml, type WorkerModules } from '../src/workers/modules.ts'
 import { interactionFixture } from './helpers/interaction.ts'
 import { agentSurface } from './helpers/agent-surface.ts'
@@ -189,6 +189,12 @@ targets:
       await expect(service.checkWorkerTools({ tools: ['task_completed'] })).rejects.toThrow()
       expect(await service.checkWorkerTools({ tools: [] })).toEqual({ missing: [] })
       expect(acquireScope).toHaveBeenCalledTimes(2)
+      f.register('glob', f.presetScope.ctx)
+      f.register('read', standard.ctx)
+      expect(await service.checkWorkerTools({
+        target: 'lead', tools: ['glob', 'read', 'request_user_input', 'preset_tool', 'standard_tool'],
+      })).toEqual({ missing: ['read', 'preset_tool'] })
+      expect(acquireScope.mock.calls.slice(2)).toEqual([[LEAD_PRESET], ['standard']])
     } finally { await standard.dispose(); await f.dispose() }
   })
 
@@ -198,7 +204,6 @@ targets:
     const f = await agentSurface({ agentPresets: { acquireScope: async () => ({ key, [Symbol.asyncDispose]: disposeSource }) } })
     const standard = createScope(f.ctx, key)
     const cleanup: Array<() => unknown> = []
-    const modelSelection = { provider: 'test', model: 'test' }
     const signal = AbortSignal.timeout(5000)
     try {
       const unregister = f.register('standard_tool', standard.ctx)

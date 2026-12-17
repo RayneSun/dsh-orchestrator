@@ -630,11 +630,15 @@ export class OrchestratorService extends TypertRemoteService {
     await this.ready
     const worker = target === 'worker'
     await using scope = await this.hostCtx.agentPresets.acquireScope(worker ? WORKER_PRESET : LEAD_PRESET)
-    const available = new Set<string>(worker ? [...commonWorkerCoreTools, ...registry.getAll(scope.key).map(tool => tool.name)] : leadToolAllowList())
+    const native = worker ? commonWorkerToolNames : leadToolAllowList()
+    const available = new Set<string>(worker ? commonWorkerCoreTools : ['request_user_input'])
+    for (const { name } of registry.getAll(scope.key)) {
+      if (worker || native.includes(name)) available.add(name)
+    }
     const candidates = [...new Set(tools)].filter(name => !available.has(name))
     if (!candidates.length) return { missing: [] }
     await using standard = await acquireStandardScope(this.hostCtx)
-    return { missing: candidates.filter(name => worker && commonWorkerToolNames.includes(name) || !standard || !registry.get(name, standard.key)) }
+    return { missing: candidates.filter(name => native.includes(name) || !standard || !registry.get(name, standard.key)) }
   }
 
   async capabilityCatalog(request: CapabilityCatalogRequest): Promise<CapabilityCatalog> {
