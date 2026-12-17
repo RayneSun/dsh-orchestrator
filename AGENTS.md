@@ -4,7 +4,7 @@
 
 ## 项目是什么
 
-`@cmjt/dsh-orchestrator` 是 DSH `0.3.0-rc.2` 的编排插件。
+`@cmjt/dsh-orchestrator` 是 DSH 的编排插件，支持范围以 `package.json` 的 `engines.dsh` 为准。开发与验收基线为 DSH `0.3.0-rc.3`。
 
 - **Lead**（主会话，预设 `may-orchestrator-lead`）：理解需求、路由、派发、转发结果。继承工具使用 `capabilities.ts` 生成的封闭 allow。完整 persona 排除普通系统提示段，自身挂载编排和 Core 提问工具。
 - **Worker**（持久**根会话**，预设 `may-orchestrator-worker`）：执行任务。由 `agents.create` 创建，与主会话同为一等会话，可使用原生日程。通用执行采用内置与启用模块的工具和 Skill 白名单，问答及展示由 Interaction Core 提供。专用 Worker 依自己的预设装配。
@@ -46,7 +46,7 @@ node scripts/verify-packaging.mjs
 npm pack --pack-destination dist
 ```
 
-## 当前平台要点（DSH 0.3.0-rc.2）
+## 当前平台要点（DSH 0.3）
 
 - **prompt 严格插值**：persona suffix 只注册 `provider`/`model` 变量，`{{cwd}}` 等未注册变量直接抛 `unknown prompt variable`（曾导致 Worker 启动即崩）。不要在 persona/suffix 里手写模板变量。
 - **cwd 自动注入**：平台 `dsh-working-directory` 给每个会话注入 `Current working directory: <path>` 上下文（dsh-base 默认加载），无需也不许在提示词里重复声明工作目录。

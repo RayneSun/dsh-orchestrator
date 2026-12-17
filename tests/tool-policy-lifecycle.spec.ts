@@ -55,7 +55,7 @@ async function fixture() {
   return { ...surface, service }
 }
 
-describe('真实 rc.1 Lead 装配', () => {
+describe('真实 DSH Lead 装配', () => {
   it('真实首方插件按能力配置挂载，原生执行器允许读取并拒绝隐藏的修改工具', async () => {
     const mutation = vi.fn(async () => 'should never execute')
     let webReady = true
@@ -74,7 +74,8 @@ describe('真实 rc.1 Lead 装配', () => {
     const plugins = [fsTools, searchTools, webTools, presentTools]
     for (const capability of leadCapabilities) {
       const plugin = plugins.find(plugin => capability.plugin.name.endsWith('/dsh-' + plugin.name))!
-      await plugin.apply(f.presetScope.ctx, plugin.Config(capability.plugin.config ?? {}) as any)
+      const config = Reflect.apply(plugin.Config, plugin, [capability.plugin.config ?? {}])
+      await plugin.apply(f.presetScope.ctx, config)
     }
     await vi.waitFor(() => expect(f.names()).toContain('web_search'))
     expect(f.names()).toEqual(leadToolAllowList().sort())
