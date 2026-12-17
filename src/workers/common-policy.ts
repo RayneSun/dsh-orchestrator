@@ -5,7 +5,7 @@ import { joinContextSections } from '@deepseek-ai/dsh-system-prompt'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { commonWorkerToolNames } from '../capabilities.ts'
 import type { ModuleTarget } from './modules.ts'
-import { skillLookup } from './module-context.ts'
+import { moduleContextName, skillLookup } from './module-context.ts'
 import { legacyContexts, runtimeContexts } from './prompt-policy.ts'
 import type { SkillRegistry } from './skills.ts'
 import { isWorkerReportTool } from './tools.ts'
@@ -63,6 +63,16 @@ export function installSkillHistoryPolicy(host: Context, agent: Agent, registry:
       checkedThrough = Math.max(checkedThrough, seq)
       const event = agent.session.eventAt(seq)
       const intent = { surfaceOp: { op: 'replace' as const, startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] }
+      if (event?.type === 'system/message') {
+        const { message } = event.data
+        const section = message.source.sections?.find(section => section.name === moduleContextName && section.state === 'active')
+        const block = section && message.content[section.contentIndex]
+        if (block?.type === 'text' && /^# 可用 Skill\n\n(?:- `|<available_skills>\n)/.test(block.text)) {
+          // The unattributed placeholder asks DSH to rebuild effective system sections this step.
+          agent.session.append('system/message', { turn, step, message: createSystemMessage('') }, intent)
+          changed = true
+        }
+      }
       if (registry && event?.type === 'tool/result' && !event.data.message.isError
         && !event.data.message.content.some(block => block.type === 'text' && block.text === retiredSkillText)) {
         const call = event.sourceEventSeqs?.map(origin => agent.session.eventAt(origin))

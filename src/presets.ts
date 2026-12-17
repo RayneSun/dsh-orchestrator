@@ -1,6 +1,6 @@
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 import { LEAD_PROMPT, WORKER_PROMPT } from './messages.ts'
-import { commonWorkerCapabilities, leadCapabilities } from './capabilities.ts'
+import { commonWorkerCapabilities, leadCapabilities, presetSkillScope } from './capabilities.ts'
 import { LEAD_PRESET, WORKER_PRESET } from './workers/catalog.ts'
 
 export { LEAD_PRESET, WORKER_PRESET } from './workers/catalog.ts'
@@ -44,7 +44,7 @@ export function buildPresetDefinitions(): PresetDefinition[] {
           config: { prefix: LEAD_PROMPT, includeRuntimeContext: false },
         },
         { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
-        { id: 'lead-runtime', name: '@cmjt/dsh-orchestrator/worker-runtime', config: { role: 'lead' } },
+        presetSkillScope('lead'),
         ...leadCapabilities.map(capability => capability.plugin),
         // request_user_input 由 Orchestrator 在 Agent 作用域注册。
         compaction,

@@ -24,6 +24,6 @@ class PresetTools extends NativeToolRegistry {
 
 export function apply(ctx: Context, config: { role?: ModuleRole } = {}) {
   const role = config.role ?? 'worker'
-  if (role === 'worker') ctx.provide('skills', ctx.orchestrator.workerSkills())
+  ctx.provide('skills', role === 'worker' ? ctx.orchestrator.workerSkills() : ctx.orchestrator.leadSkills())
   ctx.tools.setRoot(new PresetTools(tool => ctx.orchestrator.admitsPresetTool(role, tool)))
 }

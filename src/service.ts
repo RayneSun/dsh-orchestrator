@@ -32,10 +32,10 @@ import { isWorkerToolForbidden } from './worker-policy.ts'
 import { installLeadToolPolicy, leadToolAllowList } from './lead-policy.ts'
 import { COMMON_WORKER, WORKER_PRESET, WorkerCatalog, workerTypePattern, type WorkerBinding, type WorkerDefinition } from './workers/catalog.ts'
 import { commonWorkerAllowlist, installCommonWorkerPolicy, installSkillHistoryPolicy, permitsCommonWorkerTool } from './workers/common-policy.ts'
-import { capabilityToolName, capabilitySkillName, capabilityModulesChanged, configuredModules, moduleTargets, withBundleModules, type CapabilityModule, type ModuleDocument, type ModuleRole, type WorkerModules } from './workers/modules.ts'
+import { capabilityToolName, capabilitySkillName, configuredModules, moduleTargets, withBundleModules, type CapabilityModule, type ModuleDocument, type ModuleRole, type WorkerModules } from './workers/modules.ts'
 import { discoverBundleModules } from './workers/bundle-modules.ts'
 import { filteredModuleSkills, type SkillRegistry } from './workers/skills.ts'
-import { registerModuleContext, skillLookup } from './workers/module-context.ts'
+import { registerModuleContext } from './workers/module-context.ts'
 import { acquireStandardScope, installStandardTools } from './workers/standard-capabilities.ts'
 import { commonWorkerCoreTools, commonWorkerToolNames } from './capabilities.ts'
 import { discardRecoveredDispatches, WorkerExecutions, type WorkerExecution } from './workers/execution.ts'
@@ -138,8 +138,7 @@ const RECOVERY_INTERVAL_MS = 15_000
 const TODO_FLUSH_DELAY_MS = 350
 const LAUNCH_ACCEPT_TIMEOUT_MS = 120_000
 const PERSISTENCE_STAT_TIMEOUT_MS = 5_000
-const leadInheritedTools = new Set(leadToolAllowList())
-const leadModuleNativeTools = new Set([...leadInheritedTools, 'request_user_input', 'skill'])
+const leadModuleNativeTools = new Set([...leadToolAllowList(), 'request_user_input', 'skill'])
 
 function isSessionNotFoundError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
@@ -622,7 +621,7 @@ export class OrchestratorService extends TypertRemoteService {
     if (role === 'worker') return permitsCommonWorkerTool(this.workerAllowlist(), tool.name, tool)
     return ['orchestrator_dispatch', 'orchestrator_get', 'request_user_input', ...leadToolAllowList()].includes(tool.name)
       || moduleTargets(this.moduleConfig().modules, 'lead').some(target =>
-        target.tools.includes(tool.name) || tool.name === 'skill' && target.skills.length > 0)
+        tool.name === 'skill' ? target.skills.length > 0 : target.tools.includes(tool.name))
   }
 
   async checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult> {
@@ -635,11 +634,8 @@ export class OrchestratorService extends TypertRemoteService {
     await using scope = await this.hostCtx.agentPresets.acquireScope(worker ? WORKER_PRESET : LEAD_PRESET)
     const native = worker ? new Set(commonWorkerToolNames) : leadModuleNativeTools
     const available = new Set<string>(worker ? commonWorkerCoreTools : ['request_user_input'])
-    if (!worker && tools.includes('skill') && moduleTargets(this.moduleConfig().modules, 'lead').some(target => target.skills.length)) {
-      available.add('skill')
-    }
     for (const { name } of registry.getAll(scope.key)) {
-      if (worker || leadInheritedTools.has(name)) available.add(name)
+      if (worker || native.has(name)) available.add(name)
     }
     const candidates = [...new Set(tools)].filter(name => !available.has(name))
     if (!candidates.length) return { missing: [] }
@@ -669,6 +665,10 @@ export class OrchestratorService extends TypertRemoteService {
   workerSkills() {
     const core = requireInteractionCore(this.hostCtx)
     return this.moduleSkills(() => this.workerAllowlist().skills, { ...core.genui, provider: '@cmjt/dsh-interaction-core' })
+  }
+
+  leadSkills() {
+    return this.moduleSkills(() => new Set(moduleTargets(this.moduleConfig().modules, 'lead').flatMap(target => target.skills)))
   }
 
   private moduleSkills(names: () => ReadonlySet<string>, builtin?: Parameters<typeof filteredModuleSkills>[3]) {
@@ -777,7 +777,7 @@ export class OrchestratorService extends TypertRemoteService {
     keep(scoped.tools.include(routing))
     this.registerInputTool(agent)
     const extensions = this.installLeadModuleCapabilities(agent)
-    const policy = installLeadToolPolicy(agent, message => this.hostCtx.logger.warn(message), isCurrent)
+    const policy = installLeadToolPolicy(agent, message => this.hostCtx.logger.warn(message), isCurrent, this.presetSkills(agent) !== undefined)
     const release = typeof policy === 'function' ? policy : await policy
     if (release && isCurrent()) {
       this.keep(agent, release)
@@ -816,41 +816,10 @@ export class OrchestratorService extends TypertRemoteService {
   private installLeadModuleCapabilities(agent: Agent): Promise<void> {
     const keep = (dispose: () => unknown) => this.keep(agent, dispose)
     const targets = () => moduleTargets(this.moduleConfig().modules, 'lead')
-    const skillNames = () => new Set(targets().flatMap(target => target.skills))
-    const skills = this.moduleSkills(skillNames)
-    this.installLeadSkills(agent, skills, skillNames, keep)
-    registerModuleContext(this.hostCtx, agent, targets, () => skills, keep, true)
+    const skills = () => this.presetSkills(agent)
+    registerModuleContext(this.hostCtx, agent, targets, skills, keep)
+    installSkillHistoryPolicy(this.hostCtx, agent, skills, keep)
     return installStandardTools(this.hostCtx, agent, () => new Set(targets().flatMap(target => target.tools)), keep, leadModuleNativeTools, false)
-  }
-
-  private installLeadSkills(agent: Agent, skills: SkillRegistry, names: () => ReadonlySet<string>, keep: (dispose: () => unknown) => void): void {
-    const scoped = agent.ctx
-    let release: (() => unknown) | undefined
-    const tool = defineTool({
-      name: 'skill',
-      description: '加载当前主控模式允许的 Skill，使用「可用 Skill」中的完整名称。',
-      parameters: { name: { type: 'string', required: true } },
-      output: sharedJsonOutput,
-      execute: async ({ name }, exec) => {
-        if (exec.agent !== agent || !this.isLead(agent)) throw new Error('Skill 不在当前预设的白名单中')
-        const skill = await skills.get(name, skillLookup(this.hostCtx, agent, exec.signal))
-        if (!names().has(name) || !skill?.invocation.modelInvocable) throw new Error(`Skill ${name} 当前不可用`)
-        return toJson({ name: skill.name, provider: skill.provider, resourceBase: skill.resourceBase, content: skill.content })
-      },
-    })
-    const refresh = () => {
-      if (names().size && !release) {
-        release = scoped.tools.register(tool)
-      } else if (!names().size && release) {
-        release()
-        release = undefined
-      }
-    }
-    refresh()
-    const off = this.hostCtx.on('loader/volatile-update', paths => { if (capabilityModulesChanged(paths)) refresh() })
-    const offBundles = this.hostCtx.on('orchestrator/bundle-modules-changed', refresh)
-    keep(() => { off(); offBundles(); release?.() })
-    installSkillHistoryPolicy(this.hostCtx, agent, () => skills, keep)
   }
 
   private presetSkills(agent: Agent): SkillRegistry | undefined {

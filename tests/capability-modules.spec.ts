@@ -4,9 +4,9 @@ import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { apply as persona } from '@deepseek-ai/dsh-persona'
-import { createScope } from '@deepseek-ai/dsh-scope'
+import { createScope, scopeOf } from '@deepseek-ai/dsh-scope'
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
-import { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
+import { createMessage, createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { OrchestratorService } from '../src/service.ts'
 import { leadToolAllowList } from '../src/lead-policy.ts'
@@ -14,6 +14,7 @@ import { LEAD_PRESET, WORKER_PRESET, WorkerCatalog } from '../src/workers/catalo
 import { moduleContextName } from '../src/workers/module-context.ts'
 import { discoverBundleModules } from '../src/workers/bundle-modules.ts'
 import { parseModuleYaml, type ModuleDocument } from '../src/workers/modules.ts'
+import { apply as applyPresetRuntime } from '../src/workers/preset-runtime.ts'
 import { agentSurface } from './helpers/agent-surface.ts'
 import { interactionFixture } from './helpers/interaction.ts'
 
@@ -64,8 +65,8 @@ it('随包模块默认按预设装配，关闭配套或停用来源后撤回工�
   const worker = { options: {}, session: await f.createSession('worker') } as unknown as Agent
   const workerScope = createScope(f.ctx, worker, { parent: workerPreset })
   Object.assign(worker, { ctx: workerScope.ctx })
-  const read = { ...core.genui, name: 'memory-reading', provider: 'memory', content: '读记忆' }
-  const write = { ...core.genui, name: 'memory-writing', provider: 'memory', content: '写记忆' }
+  const read = { ...core.genui, name: 'memory-reading', provider: 'memory', description: ' 检索\n已有记录 <关键词> & 标签 ', content: '读记忆' }
+  const write = { ...core.genui, name: 'memory-writing', provider: 'memory', description: '写入记录', content: '写记忆' }
   const yaml = `schemaVersion: 1
 name: '@example/memory'
 targets:
@@ -101,12 +102,18 @@ targets:
       agentPresets: {
         composedPreset: (ctx: Agent['ctx']) => ctx === f.agent.ctx ? leadPreset : WORKER_PRESET,
         list: async () => [{ id: WORKER_PRESET }],
-        acquireScope: async (id: string) => ({ key: id === 'standard' ? standard : workerPreset, [Symbol.asyncDispose]: async () => {} }),
-        serviceFor: (agent: Agent) => agent === worker ? service.workerSkills() : undefined,
+        acquireScope: async (id: string) => ({
+          key: id === 'standard' ? standard : id === LEAD_PRESET ? scopeOf(f.presetScope.ctx) : workerPreset,
+          [Symbol.asyncDispose]: async () => {},
+        }),
+        serviceFor: (agent: Agent) => agent === worker ? service.workerSkills()
+          : leadPreset === LEAD_PRESET ? service.leadSkills() : undefined,
       },
     },
   })
   for (const tool of leadToolAllowList()) f.register(tool, f.presetScope.ctx)
+  f.presetScope.ctx.provide('orchestrator', service)
+  applyPresetRuntime(f.presetScope.ctx.isolate('skills'), { role: 'lead' })
   for (const name of ['memory_search', 'memory_write', 'unlisted', 'skill']) f.register(name, standardScope.ctx)
   f.register('skill', workerPresetScope.ctx)
   for (const scope of [f.presetScope, workerPresetScope]) {
@@ -137,30 +144,37 @@ targets:
     }
   }
   try {
+    expect(await service.checkWorkerTools({ target: 'lead', tools: ['skill'] })).toEqual({ missing: ['skill'] })
+    f.register('skill', f.presetScope.ctx)
     await service['configureAgent'](f.agent)
     await service['configureAgent'](worker)
+    for (const body of ['- `旧目录.正式`', '<available_skills>\n旧目录.候选\n</available_skills>']) {
+      leadSession.append('system/message', {
+        turn: 1, step: 1,
+        message: createMessage({
+          role: 'system', content: [{ type: 'text', text: `# 可用 Skill\n\n${body}` }],
+          source: { kind: 'system-prompt', sections: [{ name: moduleContextName, order: 598, state: 'active', contentIndex: 0 }] },
+        }),
+      }, { surfaceOp: 'append' })
+    }
     expect(await service.capabilityCatalog({})).toMatchObject({
       tools: ['memory_search', 'memory_write', 'skill', 'unlisted'], skills: ['memory-reading', 'memory-writing'], modules: bundled,
     })
     expect(await service.checkWorkerTools({ target: 'lead', tools: ['skill'] })).toEqual({ missing: [] })
     const lead = await step(f.agent, 1)
     const execution = await step(worker, 1)
+    expect(JSON.stringify(leadSession.deriveMessages())).not.toContain('旧目录')
     expect(lead.tools).toContain('memory_search')
     expect(lead.tools).not.toContain('memory_write')
     expect(execution.tools).toEqual(expect.arrayContaining(['memory_search', 'memory_write']))
-    expect(lead.sections.find(section => section.name === moduleContextName)?.text).toContain('# 主控查询 {{literal}}')
+    expect(lead.tools).toContain('skill')
+    expect(lead.sections.find(section => section.name === moduleContextName)?.text).toBe('# 主控查询 {{literal}}')
     expect(execution.sections.find(section => section.name === moduleContextName)?.text).toBe('# 执行写入')
     expect((await call(f.agent, 'memory_search')).results[0].result.isError).toBe(false)
     expect((await call(worker, 'memory_write')).results[0].result.isError).toBe(false)
-    const skillSignal = AbortSignal.timeout(5000)
-    const skillToolSet = ToolStep.capture(f.ctx.tools, f.agent)
-    {
-      const callSkill = (name: string) => f.ctx.tools.execute({ agent: f.agent, signal: skillSignal, toolStep: skillToolSet,
-        calls: [{ type: 'tool-call', id: name as ToolCallId, name: 'skill', arguments: JSON.stringify({ name }) }],
-      })
-      expect((await callSkill('memory-reading')).results[0].result.isError).toBe(false)
-      expect((await callSkill('memory-writing')).results[0].result.isError).toBe(true)
-    }
+    expect((await service.leadSkills().snapshot()).skills.map(skill => skill.name)).toEqual(['memory-reading'])
+    expect(await service.leadSkills().get('memory-reading')).toMatchObject({ content: '读记忆' })
+    expect(await service.leadSkills().get('memory-writing')).toBeUndefined()
     expect(await service.workerSkills().get('memory-writing')).toMatchObject({ content: '写记忆' })
     expect(await service.workerSkills().get('memory-reading')).toBeUndefined()
 

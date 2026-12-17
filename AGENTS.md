@@ -125,7 +125,7 @@ npm pack --pack-destination dist
 
 ### 工具权限
 
-- Lead：`capabilities.ts` 同时生成 preset 插件行与继承 allow：read/read_image、glob/grep、web_search/web_fetch、present。tool-fs 显式关闭 write/edit/applyPatch；不挂 todo、skill、AGENTS 或命令执行插件。自身 scope 的 orchestrator_dispatch/get 与 Core request_user_input 由 Lead 作用域注册。
+- Lead：`capabilities.ts` 同时生成 preset 插件行与继承 allow：read/read_image、glob/grep、web_search/web_fetch、present。tool-fs 显式关闭 write/edit/applyPatch；只在 Lead 模块配置了 Skill 时开放原生 `skill` 工具，由 DSH 在独立消息里发布白名单目录。不挂 todo、AGENTS 或命令执行插件。自身 scope 的 orchestrator_dispatch/get 与 Core request_user_input 由 Lead 作用域注册。
 - `orchestrator_dispatch` 和 `orchestrator_get` 校验当前实际挂载的主控根预设。切出主控时卸载 Lead 注册和继承策略，旧工具引用在执行时也会拒绝。
 - 策略装配：先关推理闸门并装空 allow，再清理旧注册；有界重试安装新 allow 后释放临时掩码。必需首方工具缺失不能静默求交：日志说明后退化 allow:[]（仅自身路由/提问）；空 allow 失败阻止请求。Lead 不监听 tools/change；重装按会话串行，agent 退出及插件卸载清理注册。
 - complete 只取代普通 section；optional context 被抑制、required context（含 cwd）保留。第三方直接改消息或在 agent 自身 scope 注册工具仍不受继承掩码控制；不修改第三方 bundle，不宣称完整隔离。

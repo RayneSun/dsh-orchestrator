@@ -14,10 +14,23 @@ describe('Orchestrator agent presets', () => {
     const lead = byId.get(LEAD_PRESET)!.plugins
     expect(lead.find(row => row.id === 'persona')!.config).toMatchObject({ includeRuntimeContext: false })
     expect(lead.find(row => row.id === 'tool-fs')!.config).toMatchObject({ read: true, readImage: true, write: false, edit: false, applyPatch: false })
-    for (const id of ['agent-instructions', 'tool-todo', 'tool-skill', 'skill-filesystem']) expect(lead.some(row => row.id === id)).toBe(false)
+    for (const id of ['agent-instructions', 'tool-todo', 'skill-filesystem']) expect(lead.some(row => row.id === id)).toBe(false)
     const instructions = byId.get(WORKER_PRESET)!.plugins.filter(row => row.id === 'agent-instructions')
     expect(instructions).toHaveLength(1)
     expect(instructions[0].config).toMatchObject({ maxBytes: 65536 })
+  })
+
+  it('两种预设都通过隔离的 Skill 注册表加载 DSH 原生目录', () => {
+    for (const [preset, role] of [[LEAD_PRESET, 'lead'], [WORKER_PRESET, 'worker']] as const) {
+      const scope = byId.get(preset)!.plugins.find(row => row.id === `${role}-skill-scope`)
+      expect(scope).toMatchObject({
+        isolate: { skills: true },
+        config: [
+          { name: '@cmjt/dsh-orchestrator/worker-runtime', config: { role } },
+          { name: '@deepseek-ai/dsh-tool-skill' },
+        ],
+      })
+    }
   })
 
   it('压缩插件放在独立 isolate group 中', () => {
