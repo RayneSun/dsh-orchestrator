@@ -71,7 +71,7 @@ function registerUi(ctx: any): void {
   const orchestrator = ctx.remote.orchestrator
   const interaction = ctx.get('dshInteractionClient') as BoardInteractionClient
   if (!interaction?.RequestView || !interaction.CardDialog || !interaction.DisplayView || !interaction.LegacyCardView) {
-    throw new Error('任务看板需要 @cmjt/dsh-interaction-core 的交互组件')
+    throw new Error('任务看板需要同一 profile 中已启用的 @cmjt/dsh-interaction-core ^0.3.0')
   }
   ctx.effect(() => ctx.sidebarRightTabs.register({
     id: TAB_ID,

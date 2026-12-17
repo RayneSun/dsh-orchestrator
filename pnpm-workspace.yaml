@@ -1,6 +1,4 @@
 overrides:
-  # DSH loads this companion from the profile. Local development uses the host contract.
-  '@cmjt/dsh-orchestrator>@cmjt/dsh-interaction-core': '-'
   zod: 4.4.3
 
 minimumReleaseAgeExclude:
@@ -87,3 +85,4 @@ minimumReleaseAgeExclude:
   - '@deepseek-ai/dsh-web@0.3.0-rc.3'
   - '@deepseek-ai/dsh-working-directory@0.3.0-rc.3'
   - '@deepseek-ai/dsh-workspace@0.3.0-rc.3'
+  - '@cmjt/dsh-interaction-core@0.3.0'

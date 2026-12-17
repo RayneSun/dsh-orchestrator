@@ -1,6 +1,6 @@
 # DSH Orchestrator
 
-`@cmjt/dsh-orchestrator` 为 DSH Web 提供主控助理、持久执行会话和任务看板。当前候选版本为 **0.4.1-alpha.7**，修正了 Lead 能力模块保存时的工具可用性检查，包含由已选 Skill 启用的 `skill` 工具。请在同一 profile 安装与宿主匹配的 Interaction Core。Node.js 要求 `^24.22.3 || >=26.13.1`。
+`@cmjt/dsh-orchestrator` 为 DSH Web 提供主控助理、持久执行会话和任务看板。**0.4.1** 修复了主控能力模块的工具和 Skill 保存校验。在同一 profile 安装并启用必需的 `@cmjt/dsh-interaction-core@^0.3.0`。Node.js 要求 `^24.22.3 || >=26.13.1`。
 
 DSH 的 manifest 兼容范围为 `>=0.3.0-rc.1 <0.4.0-0`，开发锁定 `0.3.0-rc.3`。已覆盖的宿主版本与实际部署版本见[部署与回滚](docs/deployment.md)。
 

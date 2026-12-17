@@ -5,7 +5,6 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  '@cmjt/dsh-orchestrator>@cmjt/dsh-interaction-core': '-'
   zod: 4.4.3
 
 importers:
@@ -25,6 +24,9 @@ importers:
         specifier: 4.4.3
         version: 4.4.3
     devDependencies:
+      '@cmjt/dsh-interaction-core':
+        specifier: 0.3.0
+        version: 0.3.0
       '@deepseek-ai/cordis':
         specifier: 4.2.0
         version: 4.2.0(@deepseek-ai/cordis-plugin-include@1.2.1)(@deepseek-ai/cordis-plugin-loader@1.2.1)
@@ -129,6 +131,10 @@ importers:
         version: 4.1.11(@types/node@24.19.2)(vite@8.3.4(@types/node@24.19.2)(yaml@2.9.1))
 
 packages:
+
+  '@cmjt/dsh-interaction-core@0.3.0':
+    resolution: {integrity: sha512-CEWzjYqfNXcVtyLIxjMGmuiy6lSJWDErItflknF0bkWWRUsaJdA1DznVQz7/WgK53pI/a0gu5m9lF83LI9YWAQ==}
+    engines: {dsh: '>=0.3.0-rc.1 <0.4.0-0', node: ^24.22.3 || >=26.13.1}
 
   '@deepseek-ai/cordis-plugin-group@1.2.1':
     resolution: {integrity: sha512-Xnpi4V2aflkbuhaNbrCWT+QqWm1b3Lw2JTt9N46ocxkhEbyUnLZxc7W4DjJDE0zt8//djSsdWDcbqQIu8K427Q==}
@@ -1806,6 +1812,8 @@ packages:
     resolution: {integrity: sha512-ytENFjIJFl2UwYglde2jchW2Hwm4GJFLDiSXWdTrJQBIN9Fcyp7n4DhxJEiWNAJMV1/BqWfW/kkg71UDcHJyTQ==}
 
 snapshots:
+
+  '@cmjt/dsh-interaction-core@0.3.0': {}
 
   '@deepseek-ai/cordis-plugin-group@1.2.1(@deepseek-ai/cordis-plugin-loader@1.2.1)(@deepseek-ai/cordis@4.2.0)':
     dependencies:

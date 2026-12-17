@@ -4,7 +4,7 @@
 
 ## 项目是什么
 
-`@cmjt/dsh-orchestrator` 是 DSH 的编排插件，支持范围以 `package.json` 的 `engines.dsh` 为准。开发与验收基线为 DSH `0.3.0-rc.3`。
+`@cmjt/dsh-orchestrator` 是 DSH 的编排插件，开发与验收基线为 DSH `0.3.0-rc.3`。支持范围见 `package.json` 的 `engines.dsh`。在同一 profile 安装并启用必需的配套插件 `@cmjt/dsh-interaction-core@^0.3.0`。
 
 - **Lead**（主会话，预设 `may-orchestrator-lead`）：理解需求、路由、派发、转发结果。继承工具使用 `capabilities.ts` 生成的封闭 allow。完整 persona 排除普通系统提示段，自身挂载编排和 Core 提问工具。
 - **Worker**（持久**根会话**，预设 `may-orchestrator-worker`）：执行任务。由 `agents.create` 创建，与主会话同为一等会话，可使用原生日程。通用执行采用内置与启用模块的工具和 Skill 白名单，问答及展示由 Interaction Core 提供。专用 Worker 依自己的预设装配。
@@ -24,7 +24,7 @@
 
 ## 正式发包
 
-1. 有 Alpha 的项目先在该分支提交并推送。拉取最新 `main`，再合入已同步的 Alpha。核对上一正式版、远端标签、GitHub Release 和 Verdaccio，确认新版本后，在 `main` 更新版本、相关文档和发布说明。
+1. 同步远端 `main`，核对上一正式版、远端标签、GitHub Release 和 Verdaccio。确认新版本后，在 `main` 更新版本、相关文档和发布说明。
 2. 扫描待提交代码和入包文件中的凭据、本地配置及运行日志。按下方命令检查。互不依赖的检查并行，同一快照的检查只跑一次。
 3. 从 `main` 构建并正式打包一次，归档放在项目根目录 `dist/`。记录 tgz 绝对路径和摘要。提交发布版本，在该提交创建 `v<version>` 标签，只推送 `main` 和本次标签。保留历史版本。
 4. 用同一份 tgz 并行发布 GitHub Release 和私有 Verdaccio。GitHub Release 上传构建后的 tgz 和项目需要的附加资产。私库执行 `npm publish <tgz绝对路径> --registry http://36.138.53.195:4873/`。
@@ -33,7 +33,7 @@
 
 ### 本项目检查
 
-- 日常开发分支为 `alpha`。GitHub Release 附 `docs/board-api.md`。3080 操作见[部署与回滚](docs/deployment.md)。
+- 日常开发分支为 `main`。GitHub Release 附 `docs/board-api.md`。3080 操作见[部署与回滚](docs/deployment.md)。
 - 下列命令覆盖两套 TypeScript 检查、全量测试、构建、包清单和正式打包。
 
 ```sh

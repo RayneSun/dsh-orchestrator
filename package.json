@@ -1,6 +1,6 @@
 {
   "name": "@cmjt/dsh-orchestrator",
-  "version": "0.4.1-alpha.7",
+  "version": "0.4.1",
   "description": "DSH 主控助理编排插件：Lead 通过持久子会话和 TaskRun 分发后台任务",
   "type": "module",
   "main": "./lib/index.js",
@@ -37,7 +37,7 @@
     "zod": "^4.4.3"
   },
   "peerDependencies": {
-    "@cmjt/dsh-interaction-core": "^0.3.0-alpha.1",
+    "@cmjt/dsh-interaction-core": "^0.3.0",
     "@deepseek-ai/cordis": "4.2.0",
     "@deepseek-ai/dsh-agent": ">=0.3.0-rc.1 <0.4.0-0",
     "@deepseek-ai/dsh-agent-preset-registry": ">=0.3.0-rc.1 <0.4.0-0",
@@ -57,6 +57,7 @@
     "@deepseek-ai/schemastery": "3.20.0"
   },
   "devDependencies": {
+    "@cmjt/dsh-interaction-core": "0.3.0",
     "@deepseek-ai/cordis": "4.2.0",
     "@deepseek-ai/dsh-agent": "0.3.0-rc.3",
     "@deepseek-ai/dsh-agent-preset-registry": "0.3.0-rc.3",
@@ -119,9 +120,6 @@
     }
   },
   "peerDependenciesMeta": {
-    "@cmjt/dsh-interaction-core": {
-      "optional": true
-    },
     "@deepseek-ai/cordis": {
       "optional": true
     },

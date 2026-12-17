@@ -44,8 +44,14 @@ for (const forbiddenDependency of [
 for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
   if (pkg[field]?.['@cmjt/dsh-personal-memory']) fail(`${field} still declares the removed personal memory package`)
 }
-if (pkg.peerDependencies?.['@cmjt/dsh-interaction-core'] !== '^0.3.0-alpha.1' || !pkg.dsh.client.inject.includes('@cmjt/dsh-interaction-core')) {
-  fail('Interaction Core ^0.3.0-alpha.1 must be installed as a companion plugin and injected into the Web client')
+const corePackage = '@cmjt/dsh-interaction-core'
+if (pkg.peerDependencies?.[corePackage] !== '^0.3.0' || pkg.peerDependenciesMeta?.[corePackage]?.optional
+  || pkg.dependencies?.[corePackage] || pkg.optionalDependencies?.[corePackage]
+  || !pkg.dsh.client.inject.includes(corePackage)) {
+  fail('Interaction Core ^0.3.0 must be a required peer and be injected into the Web client')
+}
+if (pkg.devDependencies?.[corePackage] !== '0.3.0') {
+  fail('Development must use Interaction Core 0.3.0')
 }
 
 const client = read('lib/client.js').trimStart()
@@ -77,7 +83,7 @@ const orchestratorRows = bundleRows.filter(([, id]) => id === 'may-dsh-orchestra
 if (orchestratorRows.length !== 1 || orchestratorRows[0][3] !== pkg.name) {
   fail(`bundle row may-dsh-orchestrator must reference ${pkg.name} exactly once`)
 }
-if (bundleRows.some(([, , , name]) => name === '@cmjt/dsh-interaction-core' || name === '@changfenhuang/dsh-genui')) {
+if (bundleRows.some(([, , , name]) => name === corePackage || name === '@changfenhuang/dsh-genui')) {
   fail('the Orchestrator bundle must leave Interaction Core activation to its companion plugin')
 }
 if (bundleRows.some(([, id, , name]) => id === 'dsh-personal-memory' || name === '@cmjt/dsh-personal-memory')) {

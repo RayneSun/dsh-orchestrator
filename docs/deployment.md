@@ -9,6 +9,10 @@
 | Interaction Core `0.3.0-alpha.7` | `/workspace/dsh-interaction-core/dist/cmjt-dsh-interaction-core-0.3.0-alpha.7.tgz` | `ec44b4bd3eab1b3abdda7a583faa17f341aec1771afb6b7df025b8d9f17d4358` |
 | Orchestrator `0.4.1-alpha.5` | `/workspace/dsh-orchestrator/dist/cmjt-dsh-orchestrator-0.4.1-alpha.5.tgz` | `5751524feddb76a7dcdbaee21603ddb41ba1650dbd9636ad4dd1e93fe05b2b91` |
 
+## 0.4.1 正式版候选
+
+Orchestrator `0.4.1` 使用 `cmjt-dsh-orchestrator-0.4.1.tgz`，必需配套为 `@cmjt/dsh-interaction-core@^0.3.0`。验收时在同一独立 Web profile 显式安装并启用正式 Core `0.3.0` 与 Orchestrator。3080 当前版本见上表。
+
 ## 构建与安装
 
 1. 在容器内核对目标 CLI 的 `dsh --version` 与 `node --version`。运行两套 TypeScript 检查和全量测试，用 `pnpm pack:dist` 构建归档。候选包在独立 `DSH_HOME` 和 Web 端口安装，跨包验收和部署使用同一组归档。
