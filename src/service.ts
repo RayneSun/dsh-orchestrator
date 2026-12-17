@@ -138,6 +138,8 @@ const RECOVERY_INTERVAL_MS = 15_000
 const TODO_FLUSH_DELAY_MS = 350
 const LAUNCH_ACCEPT_TIMEOUT_MS = 120_000
 const PERSISTENCE_STAT_TIMEOUT_MS = 5_000
+const leadInheritedTools = new Set(leadToolAllowList())
+const leadModuleNativeTools = new Set([...leadInheritedTools, 'request_user_input', 'skill'])
 
 function isSessionNotFoundError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
@@ -630,15 +632,18 @@ export class OrchestratorService extends TypertRemoteService {
     await this.ready
     const worker = target === 'worker'
     await using scope = await this.hostCtx.agentPresets.acquireScope(worker ? WORKER_PRESET : LEAD_PRESET)
-    const native = worker ? commonWorkerToolNames : leadToolAllowList()
+    const native = worker ? new Set(commonWorkerToolNames) : leadModuleNativeTools
     const available = new Set<string>(worker ? commonWorkerCoreTools : ['request_user_input'])
+    if (!worker && tools.includes('skill') && moduleTargets(this.moduleConfig().modules, 'lead').some(target => target.skills.length)) {
+      available.add('skill')
+    }
     for (const { name } of registry.getAll(scope.key)) {
-      if (worker || native.includes(name)) available.add(name)
+      if (worker || leadInheritedTools.has(name)) available.add(name)
     }
     const candidates = [...new Set(tools)].filter(name => !available.has(name))
     if (!candidates.length) return { missing: [] }
     await using standard = await acquireStandardScope(this.hostCtx)
-    return { missing: candidates.filter(name => native.includes(name) || !standard || !registry.get(name, standard.key)) }
+    return { missing: candidates.filter(name => native.has(name) || !standard || !registry.get(name, standard.key)) }
   }
 
   async capabilityCatalog(request: CapabilityCatalogRequest): Promise<CapabilityCatalog> {
@@ -814,8 +819,7 @@ export class OrchestratorService extends TypertRemoteService {
     const skills = this.moduleSkills(skillNames)
     this.installLeadSkills(agent, skills, skillNames, keep)
     registerModuleContext(this.hostCtx, agent, targets, () => skills, keep, true)
-    const native = new Set([...leadToolAllowList(), 'skill', 'request_user_input'])
-    return installStandardTools(this.hostCtx, agent, () => new Set(targets().flatMap(target => target.tools)), keep, native, false)
+    return installStandardTools(this.hostCtx, agent, () => new Set(targets().flatMap(target => target.tools)), keep, leadModuleNativeTools, false)
   }
 
   private installLeadSkills(agent: Agent, skills: SkillRegistry, names: () => ReadonlySet<string>, keep: (dispose: () => unknown) => void): void {

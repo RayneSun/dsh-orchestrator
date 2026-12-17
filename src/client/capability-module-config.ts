@@ -63,5 +63,7 @@ export function applyModuleEdit(config: ModuleConfig | undefined, { previous, ne
 export function toolsToCheck({ next, previous }: ModuleEdit, role: ModuleRole): readonly string[] {
   if (!next?.enabled.includes(role)) return []
   const allowed = previous?.enabled.includes(role) ? previous.module.targets[role]?.tools : undefined
-  return next.module.targets[role]?.tools.filter(tool => !allowed?.includes(tool)) ?? []
+  const target = next.module.targets[role]
+  return target?.tools.filter(tool => !allowed?.includes(tool)
+    && !(role === 'lead' && tool === 'skill' && target.skills.length)) ?? []
 }

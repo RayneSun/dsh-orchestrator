@@ -107,7 +107,7 @@ targets:
     },
   })
   for (const tool of leadToolAllowList()) f.register(tool, f.presetScope.ctx)
-  for (const name of ['memory_search', 'memory_write', 'unlisted']) f.register(name, standardScope.ctx)
+  for (const name of ['memory_search', 'memory_write', 'unlisted', 'skill']) f.register(name, standardScope.ctx)
   f.register('skill', workerPresetScope.ctx)
   for (const scope of [f.presetScope, workerPresetScope]) {
     persona(scope.ctx, { prefix: '完整预设', includeRuntimeContext: false } as any)
@@ -140,8 +140,9 @@ targets:
     await service['configureAgent'](f.agent)
     await service['configureAgent'](worker)
     expect(await service.capabilityCatalog({})).toMatchObject({
-      tools: ['memory_search', 'memory_write', 'unlisted'], skills: ['memory-reading', 'memory-writing'], modules: bundled,
+      tools: ['memory_search', 'memory_write', 'skill', 'unlisted'], skills: ['memory-reading', 'memory-writing'], modules: bundled,
     })
+    expect(await service.checkWorkerTools({ target: 'lead', tools: ['skill'] })).toEqual({ missing: [] })
     const lead = await step(f.agent, 1)
     const execution = await step(worker, 1)
     expect(lead.tools).toContain('memory_search')
@@ -175,6 +176,8 @@ targets:
     const off = await step(f.agent, 2)
     expect(off.tools).not.toContain('memory_search')
     expect(off.tools).not.toContain('skill')
+    expect(f.ctx.tools.get('skill', standard)).toBeDefined()
+    expect(await service.checkWorkerTools({ target: 'lead', tools: ['skill'] })).toEqual({ missing: ['skill'] })
     expect(off.sections.some(section => section.name === moduleContextName)).toBe(false)
     expect((await step(worker, 2)).sections.find(section => section.name === moduleContextName)?.text).toBe('# 执行写入')
     expect(f.ctx.tools.get('memory_search', standard)).toBeDefined()

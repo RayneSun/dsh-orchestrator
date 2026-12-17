@@ -29,7 +29,7 @@ container exec dsh-orchestrator-dev ln -sfn /opt/dsh-0.3.0-rc.3/bin/dsh /usr/loc
 
 ## Web 验收
 
-候选 Orchestrator `0.4.1-alpha.6` 与 Core `0.3.0-alpha.7` 已在 DSH `0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.3` 的独立 Web profile 中实测。覆盖主控与通用执行工具白名单、Standard 模块工具和提示词、同一工作流复用、受管上报及撤回、Core 双入口问答和结果卡回投。其余符合 manifest 范围的 DSH 版本尚未实测。3080 部署版本以本页归档表为准。
+候选 Orchestrator `0.4.1-alpha.7` 与 Core `0.3.0-alpha.7` 已在 DSH `0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.3` 的独立 Web profile 中实测。覆盖主控与通用执行工具白名单、Standard 模块工具和提示词、同一工作流复用、受管上报及撤回、Core 双入口问答和结果卡回投。其余符合 manifest 范围的 DSH 版本尚未实测。3080 部署版本以本页归档表为准。
 
 1. 登录隔离 Web 后检查主控和通用执行预设。通过主控派发和复用工作流，检查工具真实进入模型请求，以及看板只加载本会话的数据。
 2. 在受管轮次检查进展、待办和结果，分别从任务看板、Worker 会话回答 Core 问题，确认答复同步到两个入口。随后在同一个 Worker 手工发起一轮，确认专项工具和「任务上报」规则撤回。

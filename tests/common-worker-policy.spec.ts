@@ -245,6 +245,10 @@ targets:
     const edit = { previous, next: parseModuleDraft(draft) }
     expect(toolsToCheck(edit, 'lead')).toEqual(['read_memory'])
     expect(toolsToCheck(edit, 'worker')).toEqual(['image_generate'])
+    draft.targets.lead.tools += '\nskill'
+    expect(toolsToCheck({ previous, next: parseModuleDraft(draft) }, 'lead')).toEqual(['read_memory', 'skill'])
+    draft.targets.lead.skills = 'memory-reading'
+    expect(toolsToCheck({ previous, next: parseModuleDraft(draft) }, 'lead')).toEqual(['read_memory'])
     draft.enabled = []
     expect(toolsToCheck({ previous, next: parseModuleDraft(draft) }, 'worker')).toEqual([])
   })
