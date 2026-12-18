@@ -15,6 +15,7 @@
   "files": [
     "lib",
     "prompts",
+    "skills/hippocampus-memory",
     "cordis.patch.yml",
     "LICENSE",
     "README.md",

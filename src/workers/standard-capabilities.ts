@@ -4,8 +4,9 @@ import { scopeParentOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { commonWorkerToolNames } from '../capabilities.ts'
 import { capabilityModulesChanged } from './modules.ts'
+import { memoryReadToolName } from '../memory/names.ts'
 
-const builtin = new Set(commonWorkerToolNames)
+const builtin = new Set([...commonWorkerToolNames, memoryReadToolName])
 
 export async function acquireStandardScope(host: Context) {
   try { return await host.agentPresets.acquireScope('standard') }

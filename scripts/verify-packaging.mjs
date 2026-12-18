@@ -43,6 +43,7 @@ for (const forbiddenDependency of [
 }
 for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
   if (pkg[field]?.['@cmjt/dsh-personal-memory']) fail(`${field} still declares the removed personal memory package`)
+  if (pkg[field]?.['@cmjt/dsh-hippocampus']) fail(`${field} declares the standalone Hippocampus package`)
 }
 const corePackage = '@cmjt/dsh-interaction-core'
 if (pkg.peerDependencies?.[corePackage] !== '^0.3.0' || pkg.peerDependenciesMeta?.[corePackage]?.optional
@@ -107,6 +108,12 @@ for (const required of [
   'lib/worker-runtime.js',
   'prompts/lead.md',
   'prompts/worker.md',
+  'prompts/memory.md',
+  'prompts/personal.default.md',
+  'prompts/daydream.md',
+  'skills/hippocampus-memory/SKILL.md',
+  'skills/hippocampus-memory/references/memory.md',
+  'skills/hippocampus-memory/references/maintenance.md',
   'docs/vendor/fullcalendar/LICENSE.md',
   'docs/vendor/temporal-polyfill/LICENSE',
 ]) {

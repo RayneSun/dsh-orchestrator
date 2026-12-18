@@ -74,6 +74,7 @@ npm pack --pack-destination dist
 | `workers/catalog.ts` / `workers/execution.ts` / `workers/tools.ts` | Worker 目录 / 派发消息与原生轮次、调用绑定 / 专项工具注册与门控 |
 | `workers/bundle-modules.ts` / `workers/standard-capabilities.ts` / `workers/module-context.ts` | 随包 YAML 发现 / Standard 工具装配与撤回 / 按本轮工具与 Skill 装配提示词 |
 | `storage.ts` / `workspaces.ts` | 存储域与子工作区路径 |
+| `memory/` | 内置长期记忆、Markdown 读取、旧目录迁移、三种预设的记忆装配与宿主目录授权 |
 | `client/Board.tsx` | 会话与日程页签、数据刷新和回调协调 |
 | `client/task-attention.ts` | 主控会话成功派发后激活看板，新派发和新待答自动展开；待答时已可见的看板保留高亮 |
 | `client/Board.tsx` / `client/task-box.tsx` | 共享问题视图、任务时间线与 Core 展示 |
@@ -125,14 +126,14 @@ npm pack --pack-destination dist
 
 ### 工具权限
 
-- Lead：`capabilities.ts` 同时生成 preset 插件行与继承 allow：read/read_image、glob/grep、web_search/web_fetch、present。tool-fs 显式关闭 write/edit/applyPatch；只在 Lead 模块配置了 Skill 时开放原生 `skill` 工具，由 DSH 在独立消息里发布白名单目录。不挂 todo、AGENTS 或命令执行插件。自身 scope 的 orchestrator_dispatch/get 与 Core request_user_input 由 Lead 作用域注册。
+- Lead：`capabilities.ts` 同时生成 preset 插件行与继承 allow：read/read_image、glob/grep、web_search/web_fetch、present。tool-fs 自带原生 write/edit 定义，仅长期记忆启用时向 Lead 暴露，并在执行时限定实际文件属于记忆目录；applyPatch 关闭。长期记忆或 Lead 配套启用了 Skill 时开放原生 `skill` 工具，由 DSH 在独立消息里发布白名单目录。不挂 todo、AGENTS 或命令执行插件。自身 scope 的 orchestrator_dispatch/get 与 Core request_user_input 由 Lead 作用域注册。
 - `orchestrator_dispatch` 和 `orchestrator_get` 校验当前实际挂载的主控根预设。切出主控时卸载 Lead 注册和继承策略，旧工具引用在执行时也会拒绝。
 - 策略装配：先关推理闸门并装空 allow，再清理旧注册；有界重试安装新 allow 后释放临时掩码。必需首方工具缺失不能静默求交：日志说明后退化 allow:[]（仅自身路由/提问）；空 allow 失败阻止请求。Lead 不监听 tools/change；重装按会话串行，agent 退出及插件卸载清理注册。
 - complete 只取代普通 section；optional context 被抑制、required context（含 cwd）保留。第三方直接改消息或在 agent 自身 scope 注册工具仍不受继承掩码控制；不修改第三方 bundle，不宣称完整隔离。
 - 通用执行：`capabilities.ts` 同时定义内置工具挂载和默认白名单。`capabilityModules` 保存模块 YAML 和本地启用角色，`name` 使用插件名格式，`targets.lead` / `targets.worker` 分别定义工具、Skill 和 Markdown 上下文。旧 `workerModules` 在首次保存前映射到 Worker。两边复用 Standard 能力接入和会话作用域的模块上下文装配；本步实际准入的工具和 Skill 决定配套说明是否出现。预设切换、后装工具及配置变更均需回归。
 - 通用执行使用完整独立 persona，`workers/common-policy.ts` 保留获准的运行时上下文并撤回失效的历史 Skill 指令。`workers/preset-runtime.ts` 装配原生执行器和过滤后的 Skill 服务。`workers/standard-capabilities.ts` 保存预设作用域键用于同步配置更新，工具准入与执行核对当前来源，已打开的 Worker 不长期持有 Standard 预设。专用 Worker 沿用自身工具策略及 `worker-policy.ts` 的编排与旧问答限制。
 - orchestrator 不再捆绑 BrowserSkill、Computer Use 或 QQ 邮箱，Lead 也不保留对应的工具名/前缀遮蔽与 QQ 邮箱提示段抑制。不维护宿主全量工具基线或陌生名称告警；新增允许能力只改能力表并验证真实插件注册。
-- 会话权限：common Worker 在 configureWorker 时切 `danger-full-access`（沙箱全开放+审批 never）：后台无人值守，默认 workspace-write+ask 会把敏感操作永远卡在审批上；Lead 保持默认。**注意**：cordis 4 的 context proxy 对未 inject 的服务属性访问直接抛错（cannot get property without inject），permissionPresets/schedule 这类不在 static inject 里的可选服务必须用 `ctx.get(name)` 访问，否则 silently 失效（权限切换曾因此从未生效，定时标记同步同因）。
+- 会话权限：无显式沙箱选择的受管 common Worker 在 configureWorker 时切 `danger-full-access`（沙箱全开放+审批 never）：后台无人值守，默认 workspace-write+ask 会把敏感操作永远卡在审批上；Lead 保持默认。**注意**：cordis 4 的 context proxy 对未 inject 的服务属性访问直接抛错（cannot get property without inject），permissionPresets/schedule 这类不在 static inject 里的可选服务必须用 `ctx.get(name)` 访问，否则 silently 失效（权限切换曾因此从未生效，定时标记同步同因）。
 
 ### 定时任务
 
@@ -201,4 +202,5 @@ Lead 派发的 `task_running`、`task_completed`、`task_failed` 共用受管轮
 ## 背景材料
 
 - README.md：用户面说明，发版时随版本号更新。
+- [长期记忆](docs/memory.md)：记忆披露预算、原生文件授权、配置、迁移和回滚。
 - [看板接口](docs/board-api.md)、[能力模块](docs/capability-modules.md)和[当前部署与回滚](docs/deployment.md)。

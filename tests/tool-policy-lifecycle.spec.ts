@@ -77,7 +77,7 @@ describe('真实 DSH Lead 装配', () => {
       await plugin.apply(f.presetScope.ctx, config)
     }
     await vi.waitFor(() => expect(f.names()).toContain('web_search'))
-    expect(f.names()).toEqual(leadToolAllowList().sort())
+    expect(f.names()).toEqual([...leadToolAllowList(), 'write', 'edit'].sort())
     f.ctx.tools.register({ ...f.ctx.tools.get('read', f.agent)!, name: 'write', execute: mutation })
     await installLeadToolPolicy(f.agent as Agent, vi.fn())
     const admitted = async () => {

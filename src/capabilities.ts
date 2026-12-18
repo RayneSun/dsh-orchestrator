@@ -21,7 +21,7 @@ export function presetSkillScope(role: ModuleRole): PluginRow {
 export const leadCapabilities: readonly Capability[] = [
   web,
   search,
-  { plugin: { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs', config: { read: true, readImage: true, write: false, edit: false, applyPatch: false } }, tools: ['read', 'read_image'] },
+  { plugin: { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs', config: { read: true, readImage: true, write: true, edit: true, applyPatch: false } }, tools: ['read', 'read_image'] },
   { plugin: { id: 'tool-present', name: '@deepseek-ai/dsh-tool-present' }, tools: ['present'] },
 ]
 

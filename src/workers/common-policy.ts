@@ -9,6 +9,7 @@ import { moduleContextName, skillLookup } from './module-context.ts'
 import { legacyContexts, runtimeContexts } from './prompt-policy.ts'
 import type { SkillRegistry } from './skills.ts'
 import { isWorkerReportTool } from './tools.ts'
+import { memoryReadToolName } from '../memory/names.ts'
 
 const defaultTools = new Set(commonWorkerToolNames)
 const retiredSkillText = '该 Skill 在当前预设中已不可用。'
@@ -27,11 +28,11 @@ export function permitsCommonWorkerTool(allowlist: Allowlist, name: string, defi
 }
 
 export function installCommonWorkerPolicy(host: Context, agent: Agent, allowlist: () => Allowlist,
-  registry: () => SkillRegistry | undefined, keep: (dispose: () => unknown) => void) {
+  registry: () => SkillRegistry | undefined, keep: (dispose: () => unknown) => void, memoryEnabled = () => false) {
   const scoped = agent.ctx
   const tools = scoped.tools
   keep(tools.guard(exec => exec.agent === agent
-    && !permitsCommonWorkerTool(allowlist(), exec.name, exec.definition)
+    && !(exec.name === memoryReadToolName ? memoryEnabled() : permitsCommonWorkerTool(allowlist(), exec.name, exec.definition))
     ? '此工具不在通用执行的白名单中' : undefined))
 
   installSkillHistoryPolicy(host, agent, registry, keep, true)

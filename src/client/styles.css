@@ -292,3 +292,4 @@
 
 /* 日程行来源回链（日程页多的一行） */
 .dsho-src{flex-basis:100%;font-size:10px;color:var(--dsw-alias-label-tertiary);margin:2px 0 0 23px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dsho-memory-result{white-space:pre-wrap;overflow-wrap:anywhere}

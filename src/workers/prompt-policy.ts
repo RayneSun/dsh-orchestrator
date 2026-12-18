@@ -2,12 +2,13 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
 import { moduleContextName } from './module-context.ts'
 import { reportSection } from './tools.ts'
+import { legacyMemoryContextName, memoryContextName } from '../memory/names.ts'
 
 export const capabilitySection = 'orchestrator:worker-capabilities'
 const roster = 'orchestrator:roster'
 const ownedSections = new Set([PERSONA_PREFIX_SECTION, moduleContextName, reportSection, capabilitySection])
-export const runtimeContexts = new Set(['working-directory:current', 'sandbox:policy', 'approval:policy', 'subagent:delegation', roster])
-export const legacyContexts = new Set([moduleContextName, reportSection, capabilitySection, 'interaction:genui'])
+export const runtimeContexts = new Set(['working-directory:current', 'sandbox:policy', 'approval:policy', 'subagent:delegation', roster, memoryContextName])
+export const legacyContexts = new Set([moduleContextName, reportSection, capabilitySection, 'interaction:genui', legacyMemoryContextName])
 
 export function installPromptPolicy(agent: Agent, keep: (dispose: () => unknown) => void): void {
   // refreshContext evaluates runtime providers again after assembly. Shadow any

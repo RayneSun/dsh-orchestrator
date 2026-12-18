@@ -15,9 +15,10 @@ import type { CapabilityCatalog } from '../remote.ts'
 const HOST_NAMESPACE = 'may-dsh-orchestrator'
 const SETTINGS_ID = '@cmjt/dsh-orchestrator/settings'
 
-const SUMMARY = '配置 Lead 与 Worker 的能力模块、Worker 默认模型和终态消息投递。'
+const SUMMARY = '配置长期记忆、能力模块、通用执行默认模型和结果通知。'
 const MODEL_HINT = '默认模型只用于新建 Worker；留空则继承主会话。已有 Worker 保持原模型，失效时才按此顺序重选。'
 const DELIVERY_HINT = '选择哪些结果需要通知主会话。静默任务仅在看板显示。'
+const MEMORY_LABEL = '长期记忆'
 
 const STATUS_FIELDS = [
   { field: 'deliverOnCompleted', label: '完成通知' },
@@ -62,12 +63,13 @@ class SettingsCardController {
   private readonly section: any
   private readonly store: any
   private readonly unsubscribe: () => void
-  private savingModules = false
+  private savingImmediate = false
+  private memoryError = ''
 
   constructor(
     private readonly scope: {
-      getSnapshot(): { value?: ModuleConfig; revision?: number }
-      mutate(ops: { op: 'set'; path: string[]; value: ModuleDocument[] }[], expectedRevision?: number): Promise<boolean>
+      getSnapshot(): { value?: ModuleConfig & { memoryEnabled?: boolean }; revision?: number }
+      mutate(ops: { op: 'set'; path: string[]; value: ModuleDocument[] | boolean }[], expectedRevision?: number): Promise<boolean>
     },
     private readonly loadModelCatalog: () => Promise<any>,
     private readonly checkTools: (target: ModuleRole, tools: readonly string[]) => Promise<string[]>,
@@ -84,6 +86,7 @@ class SettingsCardController {
 
   private projection(): Record<string, unknown> {
     const shell = this.section.shell()
+    const config = this.scope.getSnapshot().value
     const fields: Record<string, unknown> = {}
     for (const field of [...STATUS_FIELDS.map(item => item.field), ...MODEL_FIELDS]) fields[field] = this.section.field(field)
     return {
@@ -91,12 +94,14 @@ class SettingsCardController {
       writable: shell.writable,
       dirty: shell.dirty,
       invalid: shell.invalid,
-      saving: shell.saving || this.savingModules,
+      saving: shell.saving || this.savingImmediate,
       failed: shell.failed,
       modules: {
-        config: this.scope.getSnapshot().value,
-        disabled: !shell.available || !shell.writable || shell.saving || this.savingModules,
+        config,
+        disabled: !shell.available || !shell.writable || shell.saving || this.savingImmediate,
       },
+      memoryEnabled: config?.memoryEnabled !== false,
+      memoryError: this.memoryError,
       ...fields,
     }
   }
@@ -107,8 +112,8 @@ class SettingsCardController {
 
   private async updateModule(edit: ModuleEdit): Promise<string | undefined> {
     const state = this.section.shell()
-    if (!state.available || !state.writable || state.saving || this.savingModules) return '设置当前无法保存，请稍后再试。'
-    this.savingModules = true
+    if (!state.available || !state.writable || state.saving || this.savingImmediate) return '设置当前无法保存，请稍后再试。'
+    this.savingImmediate = true
     this.publish()
     try {
       const { value, revision } = this.scope.getSnapshot()
@@ -124,7 +129,26 @@ class SettingsCardController {
     } catch (error) {
       return error instanceof Error ? error.message : '暂时无法修改模块，请重试。'
     } finally {
-      this.savingModules = false
+      this.savingImmediate = false
+      this.publish()
+    }
+  }
+
+  private async setMemory(enabled: boolean) {
+    const state = this.section.shell()
+    if (!state.available || !state.writable || state.saving || this.savingImmediate) return
+    this.savingImmediate = true
+    this.memoryError = ''
+    this.publish()
+    try {
+      const { revision } = this.scope.getSnapshot()
+      if (!await this.scope.mutate([{ op: 'set', path: ['memoryEnabled'], value: enabled }], revision)) {
+        this.memoryError = '长期记忆设置未保存，请重试。'
+      }
+    } catch (error) {
+      this.memoryError = error instanceof Error ? error.message : '长期记忆设置未保存，请重试。'
+    } finally {
+      this.savingImmediate = false
       this.publish()
     }
   }
@@ -138,8 +162,9 @@ class SettingsCardController {
     return {
       hooks: { settingsCard: this.store },
       edit: (field: string, text: string) => this.section.actions().edit(field, text),
-      save: () => { if (!this.savingModules) return this.section.save() },
+      save: () => { if (!this.savingImmediate) return this.section.save() },
       updateModule: (edit: ModuleEdit) => this.updateModule(edit),
+      setMemory: (enabled: boolean) => this.setMemory(enabled),
       discard: () => this.section.actions().discard(),
       loadModelCatalog: this.loadModelCatalog,
       loadCatalog: this.loadCatalog,
@@ -219,6 +244,14 @@ function SettingsCard(props: any): React.ReactElement {
   const disabled = !state.writable || state.saving
   return (
     <div className="dsho-settings">
+      <fieldset className="dsho-settings-section" disabled={disabled || !state.available}>
+        <div className="dsho-settings-heading">
+          <div><h3>{MEMORY_LABEL}</h3><p>主控助理、通用执行和标准模式共享。切换从下一轮生效。</p></div>
+          <primitives.Switch checked={state.memoryEnabled} disabled={disabled || !state.available}
+            label={MEMORY_LABEL} onChange={props.setMemory} />
+        </div>
+        {state.memoryError && <p className="dsho-settings-error" role="alert">{state.memoryError}</p>}
+      </fieldset>
       <CapabilityModuleSettings {...state.modules} loadCatalog={props.loadCatalog} subscribeCatalog={props.subscribeCatalog} onApply={props.updateModule} />
       <primitives.SettingsForm labels={FORM_LABELS} state={state} onSave={props.save} onDiscard={props.discard}>
         <div className="dsho-settings-general">

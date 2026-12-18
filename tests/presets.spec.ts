@@ -6,14 +6,14 @@ describe('Orchestrator agent presets', () => {
   const presets = buildPresetDefinitions()
   const byId = new Map(presets.map(preset => [preset.id, preset]))
 
-  it('注册 Lead 和唯一的统一 Worker 预设', () => {
+  it('只注册主控和通用执行，白日梦通过主控预设运行', () => {
     expect(presets.map(preset => preset.id)).toEqual([LEAD_PRESET, WORKER_PRESET])
   })
 
-  it('只有执行会话挂载 AGENTS，Lead 使用独立 persona 且文件只读', () => {
+  it('只有执行会话挂载 AGENTS，Lead 装载原生读写但不装载补丁工具', () => {
     const lead = byId.get(LEAD_PRESET)!.plugins
     expect(lead.find(row => row.id === 'persona')!.config).toMatchObject({ includeRuntimeContext: false })
-    expect(lead.find(row => row.id === 'tool-fs')!.config).toMatchObject({ read: true, readImage: true, write: false, edit: false, applyPatch: false })
+    expect(lead.find(row => row.id === 'tool-fs')!.config).toMatchObject({ read: true, readImage: true, write: true, edit: true, applyPatch: false })
     for (const id of ['agent-instructions', 'tool-todo', 'skill-filesystem']) expect(lead.some(row => row.id === id)).toBe(false)
     const instructions = byId.get(WORKER_PRESET)!.plugins.filter(row => row.id === 'agent-instructions')
     expect(instructions).toHaveLength(1)

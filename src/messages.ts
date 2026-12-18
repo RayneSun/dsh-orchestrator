@@ -11,7 +11,17 @@ const blockReasonLabels: Record<string, string> = {
   runtime: '运行时',
 }
 
-export const LEAD_PROMPT = readFileSync(new URL('../prompts/lead.md', import.meta.url), 'utf8').trimEnd()
+const promptDirectory = new URL('../prompts/', import.meta.url)
+
+export function readPrompt(name: string): string {
+  return readFileSync(new URL(`${name}.md`, promptDirectory), 'utf8').trimEnd()
+}
+
+const leadMemoryCapabilityLine = /^- 记忆查询和维护：[^\r\n]*(?:\r?\n|$)/mu
+export const LEAD_PROMPT_WITH_MEMORY = readPrompt('lead')
+export const LEAD_PROMPT = LEAD_PROMPT_WITH_MEMORY.replace(leadMemoryCapabilityLine, '')
+export const hasLeadMemoryCapability = (text: string) => leadMemoryCapabilityLine.test(text)
+export const MEMORY_SKILL_DIRECTORY = new URL('../skills/hippocampus-memory/', import.meta.url)
 
 /** 供 Lead 路由使用的能力描述和可派发类型。 */
 export function renderWorkerCapabilities(descriptions: readonly string[], workers: readonly WorkerDefinition[]): string {
@@ -32,7 +42,7 @@ ${extensions ? extensions + '\n' : ''}- 可派发类型：${workers.map(worker =
 /**
  * 固化在 Worker 预设 persona 里的通用约束。
  */
-export const WORKER_PROMPT = readFileSync(new URL('../prompts/worker.md', import.meta.url), 'utf8').trimEnd()
+export const WORKER_PROMPT = readPrompt('worker')
 
 /** 保留派发需求原文，追加宿主的上报提示。 */
 export function workerPrompt(task: TaskRecord): string {

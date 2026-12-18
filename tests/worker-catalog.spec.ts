@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { LEAD_PRESET, WorkerCatalog, WORKER_PRESET } from '../src/workers/catalog.ts'
 import { conversationSchema, createConversation, dispatchInputSchema } from '../src/types.ts'
-import { buildPresetDefinitions } from '../src/presets.ts'
+import { legacyDaydreamPreset } from '../src/memory/names.ts'
 import { renderWorkerCapabilities } from '../src/messages.ts'
 import { OrchestratorService } from '../src/service.ts'
 
@@ -13,7 +13,7 @@ describe('Worker 目录', () => {
     expect(conversationSchema.parse(legacy)).toMatchObject({ type: 'common', preset: WORKER_PRESET })
     expect(conversationSchema.parse({ ...legacy, mode: 'general' })).toMatchObject({ type: 'common', preset: WORKER_PRESET })
     expect(conversationSchema.parse({ ...legacy, mode: 'removed' }).type).toBe('removed')
-    expect(buildPresetDefinitions().map(preset => preset.id)).toEqual([LEAD_PRESET, WORKER_PRESET])
+    expect(() => new WorkerCatalog([{ type: 'daydream', preset: legacyDaydreamPreset }])).toThrow('与内置预设冲突')
   })
 
   it('派发输入保留省略，目录拒绝未加载、损坏、停用、改绑和冲突', async () => {

@@ -6,6 +6,7 @@ import type { BoardInteractionClient } from './interaction.ts'
 import { registerSettingsCard } from './settings-card.tsx'
 import { LEAD_PRESET } from '../workers/catalog.ts'
 import { BOARD_KIND, revealTaskBoard, watchTaskBoard } from './task-attention.ts'
+import { registerMemoryToolRow } from './memory-tool-row.tsx'
 
 const PLUGIN_ID = '@cmjt/dsh-orchestrator'
 const TAB_ID = `${PLUGIN_ID}/board`
@@ -73,6 +74,7 @@ function registerUi(ctx: any): void {
   if (!interaction?.RequestView || !interaction.CardDialog || !interaction.DisplayView || !interaction.LegacyCardView) {
     throw new Error('任务看板需要同一 profile 中已启用的 @cmjt/dsh-interaction-core ^0.3.0')
   }
+  registerMemoryToolRow(ctx)
   ctx.effect(() => ctx.sidebarRightTabs.register({
     id: TAB_ID,
     kind: BOARD_KIND,

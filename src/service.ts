@@ -9,6 +9,7 @@ import { defineTool, type ToolDefinition, type ToolExecution, type ToolExecution
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ScopeKey } from '@deepseek-ai/dsh-scope'
 import { SessionLogOffset, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
@@ -16,8 +17,8 @@ import type {} from '@deepseek-ai/dsh-api-settings-controller'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-tool-present/types'
-import type {} from '@deepseek-ai/dsh-system-prompt'
-import { deliveryNotice, renderWorkerCapabilities, revisionPrompt, todoProjection, todoStatusSection, workerPrompt } from './messages.ts'
+import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
+import { LEAD_PROMPT_WITH_MEMORY, deliveryNotice, renderWorkerCapabilities, revisionPrompt, todoProjection, todoStatusSection, workerPrompt } from './messages.ts'
 import { type ScheduleServiceLike, type SessionActivityGroup } from './host-contracts.ts'
 import { DISPATCH_TOOL_PARAMETERS } from './tool-parameters.ts'
 import {
@@ -34,7 +35,7 @@ import { COMMON_WORKER, WORKER_PRESET, WorkerCatalog, workerTypePattern, type Wo
 import { commonWorkerAllowlist, installCommonWorkerPolicy, installSkillHistoryPolicy, permitsCommonWorkerTool } from './workers/common-policy.ts'
 import { capabilityToolName, capabilitySkillName, configuredModules, moduleTargets, withBundleModules, type CapabilityModule, type ModuleDocument, type ModuleRole, type WorkerModules } from './workers/modules.ts'
 import { discoverBundleModules } from './workers/bundle-modules.ts'
-import { filteredModuleSkills, type SkillRegistry } from './workers/skills.ts'
+import { filteredModuleSkills, type SkillLookup, type SkillRegistry } from './workers/skills.ts'
 import { registerModuleContext } from './workers/module-context.ts'
 import { acquireStandardScope, installStandardTools } from './workers/standard-capabilities.ts'
 import { commonWorkerCoreTools, commonWorkerToolNames } from './capabilities.ts'
@@ -49,6 +50,8 @@ import { readModelAttribution, withModelAttribution } from './model-info.ts'
 import { buildChildWorkspace } from './workspaces.ts'
 import { orchestratorDomain } from './storage.ts'
 import { buildPresetDefinitions, LEAD_PRESET } from './presets.ts'
+import { daydreamTools, MemoryRuntime } from './memory/runtime.ts'
+import { evolvedSkillProvider, isMemoryWrite, legacyMemoryPackage, memoryReadToolName, memorySkillName, memoryWrites } from './memory/names.ts'
 import {
   activateConversation,
   appendOutlineSubject,
@@ -138,7 +141,7 @@ const RECOVERY_INTERVAL_MS = 15_000
 const TODO_FLUSH_DELAY_MS = 350
 const LAUNCH_ACCEPT_TIMEOUT_MS = 120_000
 const PERSISTENCE_STAT_TIMEOUT_MS = 5_000
-const leadModuleNativeTools = new Set([...leadToolAllowList(), 'request_user_input', 'skill'])
+const leadModuleNativeTools = new Set([...leadToolAllowList(), 'request_user_input', 'skill', ...memoryWrites, memoryReadToolName])
 
 function isSessionNotFoundError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
@@ -205,12 +208,15 @@ interface OrchestratorConfigRefs {
   workerReasoningEffort?: ConfigRef<string>
   workerModules?: ConfigRef<WorkerModules>
   capabilityModules?: ConfigRef<ModuleDocument[] | null>
+  memoryEnabled?: ConfigRef<boolean>
+  memoryDir?: string
 }
 
 export class OrchestratorService extends TypertRemoteService {
   static inject = [
     'agents', 'sessions', 'storageDomain',
     'sessionController', 'sessionPersistence', 'agentPresets', 'sessionTitle', 'dshMasterInteraction',
+    'tools', 'skills', 'systemPrompt',
   ]
 
   /**
@@ -222,6 +228,8 @@ export class OrchestratorService extends TypertRemoteService {
     deliverOnCompleted: sz.boolean().default(true).volatile(),
     deliverOnFailed: sz.boolean().default(true).volatile(),
     deliverOnInterrupted: sz.boolean().default(true).volatile(),
+    memoryEnabled: sz.boolean().default(true).volatile(),
+    memoryDir: sz.string(),
     workers: sz.array(sz.object({
       type: sz.string().required(),
       preset: sz.string().required(),
@@ -246,6 +254,7 @@ export class OrchestratorService extends TypertRemoteService {
   })
 
   private readonly workerCatalog: WorkerCatalog
+  private readonly memory?: MemoryRuntime
   private ready: Promise<void>
   private domain: DomainType | undefined
   private chain: Promise<unknown> = Promise.resolve()
@@ -283,6 +292,7 @@ export class OrchestratorService extends TypertRemoteService {
       })
     }
     this.workerCatalog = new WorkerCatalog(configRefs?.workers)
+    this.memory = MemoryRuntime.create(hostCtx, () => configRefs?.memoryEnabled?.get() !== false, configRefs?.memoryDir)
     this.ready = this.start()
   }
 
@@ -346,6 +356,7 @@ export class OrchestratorService extends TypertRemoteService {
     const domain = await this.hostCtx.storageDomain.open(orchestratorDomain)
     this.domain = domain
     try {
+      await this.memory?.start()
       await this.refreshBundleModules(false)
       await this.registerPresets()
       this.hostCtx.effect(() => {
@@ -411,6 +422,7 @@ export class OrchestratorService extends TypertRemoteService {
       }, 'may-orchestrator:lifecycle')
 
       await this.recoverRuntimeState()
+      this.memory?.startDaydream()
       void this.recoverDeliveries()
       void this.syncScheduleMarks().catch(error => {
         this.hostCtx.logger.warn(`orchestrator: initial schedule mark sync failed: ${String(error)}`)
@@ -541,7 +553,7 @@ export class OrchestratorService extends TypertRemoteService {
   }
 
   private isLead(agent: Agent): boolean {
-    return delegationDepthOf(agent) === 0 && this.composedPreset(agent) === LEAD_PRESET
+    return delegationDepthOf(agent) === 0 && this.composedPreset(agent) === LEAD_PRESET && !this.memory?.isDaydreamWorkspace(agent.session)
   }
 
   private isWorkerPreset(agent: Agent): boolean {
@@ -557,7 +569,8 @@ export class OrchestratorService extends TypertRemoteService {
       await this.configureWorker(agent)
       return
     }
-    if (this.isLead(agent) || this.isWorkerPreset(agent) || this.installed.has(key) || this.presetConfigurations?.has(key)) {
+    if (this.composedPreset(agent) === LEAD_PRESET || this.isWorkerPreset(agent)
+      || this.installed.has(key) || this.presetConfigurations?.has(key)) {
       await this.configurePreset(agent)
     }
   }
@@ -592,8 +605,9 @@ export class OrchestratorService extends TypertRemoteService {
         this.hostCtx.logger.warn(`orchestrator: cannot discover capability modules: ${String(error)}`)
         return []
       })
-      if (JSON.stringify(modules) === JSON.stringify(this.bundledModules)) return
-      this.bundledModules = modules
+      const offered = modules.filter(module => module.name !== legacyMemoryPackage)
+      if (JSON.stringify(offered) === JSON.stringify(this.bundledModules)) return
+      this.bundledModules = offered
       this.hostCtx.emit('orchestrator/bundle-modules-changed')
       if (reloaded) this.hostCtx.emit('commands/change')
     })
@@ -605,23 +619,24 @@ export class OrchestratorService extends TypertRemoteService {
     const legacy = documents === undefined ? this.configRefs?.workerModules?.get() : undefined
     const bundled = this.bundledModules
     if (!this.cachedModules || this.cachedModules.documents !== documents || this.cachedModules.legacy !== legacy || this.cachedModules.bundled !== bundled) {
-      const saved = configuredModules(documents, legacy)
-        .filter(({ module, source }) => source !== 'bundle' || bundled?.some(item => item.name === module.name))
+      const saved = configuredModules(documents, legacy).filter(({ module, source }) => module.name !== legacyMemoryPackage
+        && (source !== 'bundle' || bundled?.some(item => item.name === module.name)))
       const modules = withBundleModules(saved, bundled)
       this.cachedModules = { documents, legacy, bundled, modules, worker: commonWorkerAllowlist(moduleTargets(modules, 'worker')) }
     }
     return this.cachedModules
   }
 
-  private workerAllowlist() {
-    return this.moduleConfig().worker
-  }
-
-  admitsPresetTool(role: ModuleRole, tool: ToolDefinition): boolean {
-    if (role === 'worker') return permitsCommonWorkerTool(this.workerAllowlist(), tool.name, tool)
-    return ['orchestrator_dispatch', 'orchestrator_get', 'request_user_input', ...leadToolAllowList()].includes(tool.name)
-      || moduleTargets(this.moduleConfig().modules, 'lead').some(target =>
-        tool.name === 'skill' ? target.skills.length > 0 : target.tools.includes(tool.name))
+  admitsPresetTool(role: ModuleRole, tool: ToolDefinition, scope?: ScopeKey): boolean {
+    const { name } = tool
+    if (role === 'lead' && this.isDaydreamScope(scope)) return this.memory?.available() === true && daydreamTools.has(name)
+    if (name === memoryReadToolName) return this.memory?.available() === true
+    if (role === 'worker') return permitsCommonWorkerTool(this.moduleConfig().worker, name, tool)
+    if (isMemoryWrite(name)) return this.memory?.available() === true
+    if (name === 'skill' && this.memory?.available()) return true
+    if ((name !== 'skill' && leadModuleNativeTools.has(name)) || name === 'orchestrator_dispatch' || name === 'orchestrator_get') return true
+    return moduleTargets(this.moduleConfig().modules, 'lead').some(target =>
+      name === 'skill' ? target.skills.length > 0 : target.tools.includes(name))
   }
 
   async checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult> {
@@ -656,25 +671,32 @@ export class OrchestratorService extends TypertRemoteService {
     const snapshot = await skills?.snapshot(lookup)
     return {
       tools: (tools?.getAll(standard.key) ?? []).map(tool => tool.name)
-        .filter(name => capabilityToolName.test(name)).sort(),
-      skills: (snapshot?.skills ?? []).filter(skill => skill.invocation.modelInvocable).map(skill => skill.name).sort(),
+        .filter(name => name !== memoryReadToolName && capabilityToolName.test(name)).sort(),
+      skills: (snapshot?.skills ?? []).filter(skill => skill.invocation.modelInvocable && skill.name !== memorySkillName
+        && skill.provider !== evolvedSkillProvider).map(skill => skill.name).sort(),
       modules,
     }
   }
 
   workerSkills() {
     const core = requireInteractionCore(this.hostCtx)
-    return this.moduleSkills(() => this.workerAllowlist().skills, { ...core.genui, provider: '@cmjt/dsh-interaction-core' })
+    return this.moduleSkills(() => this.moduleConfig().worker.skills, { ...core.genui, provider: '@cmjt/dsh-interaction-core' })
   }
 
   leadSkills() {
-    return this.moduleSkills(() => new Set(moduleTargets(this.moduleConfig().modules, 'lead').flatMap(target => target.skills)))
+    return this.moduleSkills(options => this.isDaydreamScope(options?.scope) ? new Set()
+      : new Set(moduleTargets(this.moduleConfig().modules, 'lead').flatMap(target => target.skills)))
   }
 
-  private moduleSkills(names: () => ReadonlySet<string>, builtin?: Parameters<typeof filteredModuleSkills>[3]) {
+  private isDaydreamScope(scope?: ScopeKey): boolean {
+    return this.memory?.isDaydreamWorkspace((scope as { session?: Agent['session'] } | undefined)?.session) === true
+  }
+
+  private moduleSkills(names: (options?: SkillLookup) => ReadonlySet<string>, builtin?: NonNullable<Awaited<ReturnType<SkillRegistry['get']>>>) {
     return filteredModuleSkills(
       () => this.hostCtx.get('skills') as SkillRegistry | undefined,
-      names, () => acquireStandardScope(this.hostCtx), builtin)
+      options => new Set([...names(options)].filter(name => name !== memorySkillName)), () => acquireStandardScope(this.hostCtx),
+      () => [...(builtin ? [builtin] : []), ...(this.memory?.skills() ?? [])], this.memory?.evolvedSkills)
   }
 
   /** 只呈现通用执行已启用且能力齐备的模块描述。 */
@@ -717,7 +739,9 @@ export class OrchestratorService extends TypertRemoteService {
       pending.delete(key)
       const teardown = this.resetInstalled(key)
       try {
-        if (this.composedPreset(agent) === WORKER_PRESET) await this.configureCommonWorker(agent)
+        const preset = this.composedPreset(agent)
+        if (preset === WORKER_PRESET) await this.configureCommonWorker(agent)
+        else if (preset === LEAD_PRESET && this.memory?.isDaydreamWorkspace(agent.session)) this.configureDaydream(agent)
         else {
           if (this.isWorkerPreset(agent)) this.registerWorkerGenui(agent)
           installSkillHistoryPolicy(this.hostCtx, agent, undefined, dispose => this.keep(agent, dispose))
@@ -732,6 +756,18 @@ export class OrchestratorService extends TypertRemoteService {
     pending.set(key, run)
     try { await run }
     finally { if (pending.get(key) === run) pending.delete(key) }
+  }
+
+  private configureDaydream(agent: Agent): void {
+    const keep = (dispose: () => unknown) => this.keep(agent, dispose)
+    installPromptPolicy(agent, keep)
+    installSkillHistoryPolicy(this.hostCtx, agent, () => this.presetSkills(agent), keep)
+    keep(agent.ctx.on('system-prompt/assemble', async (_assembly, { scope }, next) => {
+      const assembly = await next()
+      if (scope !== agent) return assembly
+      return { ...assembly, sections: assembly.sections.filter(section => section.name !== PERSONA_PREFIX_SECTION) }
+    }))
+    this.memory?.mount(agent.ctx, 'daydream', keep, agent)
   }
 
   private async installLead(agent: Agent): Promise<void> {
@@ -760,8 +796,12 @@ export class OrchestratorService extends TypertRemoteService {
       const assembly = await next()
       if (scope !== agent) return assembly
       const [workers, descriptions] = await Promise.all([availableWorkers(), this.discoverWorkerModuleDescriptions()])
-      return { ...assembly, sections: assembly.sections.map(section => section.name === capabilitySection
-        ? { ...section, text: renderWorkerCapabilities(descriptions, workers) } : section) }
+      const memoryEnabled = this.memory?.available() === true
+      return { ...assembly, sections: assembly.sections.map(section => {
+        if (section.name === capabilitySection) return { ...section, text: renderWorkerCapabilities(descriptions, workers) }
+        if (section.name === PERSONA_PREFIX_SECTION && memoryEnabled) return { ...section, text: LEAD_PROMPT_WITH_MEMORY }
+        return section
+      }) }
     }, { prepend: true }))
     this.keep(agent, scoped.systemPrompt.context({
       name: 'orchestrator:roster',
@@ -776,8 +816,10 @@ export class OrchestratorService extends TypertRemoteService {
     routing.set(agent, definitions.map(tool => tool.name))
     keep(scoped.tools.include(routing))
     this.registerInputTool(agent)
+    this.memory?.mount(scoped, 'lead', keep, agent)
     const extensions = this.installLeadModuleCapabilities(agent)
-    const policy = installLeadToolPolicy(agent, message => this.hostCtx.logger.warn(message), isCurrent, this.presetSkills(agent) !== undefined)
+    const policy = installLeadToolPolicy(agent, message => this.hostCtx.logger.warn(message), isCurrent,
+      this.presetSkills(agent) !== undefined, this.memory !== undefined)
     const release = typeof policy === 'function' ? policy : await policy
     if (release && isCurrent()) {
       this.keep(agent, release)
@@ -806,10 +848,12 @@ export class OrchestratorService extends TypertRemoteService {
     this.keep(agent, agent.ctx.tools.register(core.createUi))
     const keep = (dispose: () => unknown) => this.keep(agent, dispose)
     installPromptPolicy(agent, keep)
-    installCommonWorkerPolicy(this.hostCtx, agent, () => this.workerAllowlist(), () => this.presetSkills(agent), keep)
+    this.memory?.mount(agent.ctx, 'worker', keep, agent)
+    installCommonWorkerPolicy(this.hostCtx, agent, () => this.moduleConfig().worker, () => this.presetSkills(agent), keep,
+      () => this.memory?.available() === true)
     registerModuleContext(this.hostCtx, agent, () => moduleTargets(this.moduleConfig().modules, 'worker'),
       () => this.presetSkills(agent), keep)
-    await installStandardTools(this.hostCtx, agent, () => this.workerAllowlist().tools, keep)
+    await installStandardTools(this.hostCtx, agent, () => this.moduleConfig().worker.tools, keep)
     ready = true
   }
 
@@ -906,8 +950,9 @@ export class OrchestratorService extends TypertRemoteService {
     if (binding.type === COMMON_WORKER) {
       try {
         const presets = this.hostCtx.get?.('permissionPresets') as { set(session: unknown, name: string): void } | undefined
+        const policy = this.hostCtx.get?.('sandboxPolicy') as { overrideOf(session: Agent['session']): string | undefined } | undefined
         if (!presets) this.hostCtx.logger.warn('orchestrator: permissionPresets service unavailable; worker stays on default preset')
-        else presets.set(agent.session, 'danger-full-access')
+        else if (!policy?.overrideOf(agent.session)) presets.set(agent.session, 'danger-full-access')
       } catch (error) {
         this.hostCtx.logger.warn(`orchestrator: worker permission preset unavailable: ${String(error)}`)
       }

@@ -1,4 +1,5 @@
 import type { AgentPreset } from '@deepseek-ai/dsh-agent-preset-registry'
+import { legacyDaydreamPreset } from '../memory/names.ts'
 
 export const LEAD_PRESET = 'may-orchestrator-lead'
 export const COMMON_WORKER = 'common'
@@ -36,7 +37,7 @@ export class WorkerCatalog {
       if (!workerTypePattern.test(type) || type === 'general' || this.definitions.has(type)) {
         throw new Error(`Worker 类型无效或重复：${type}`)
       }
-      if (!preset.trim() || preset === LEAD_PRESET || preset === WORKER_PRESET) {
+      if (!preset.trim() || preset === LEAD_PRESET || preset === WORKER_PRESET || preset === legacyDaydreamPreset) {
         throw new Error(`Worker ${type} 的预设无效或与内置预设冲突：${preset}`)
       }
       this.definitions.set(type, definition)
