@@ -32,24 +32,38 @@ describe('deliveryNotice 用户待办/日程段', () => {
     expect(text).not.toContain('todo_2')
     const without = deliveryNotice(baseTask(), conv, [])
     expect(without).not.toContain('用户待办/日程')
+    expect(without).not.toMatch(/present|dsh-ui/)
   })
 })
 
-describe('deliveryNotice 制品交付', () => {
-  it('要求 Lead 先用 present 交付，再按输出规范精简正文并保留卡片', () => {
-    const task: TaskRecord = {
-      ...createTask({ id: 't1', parentSessionId: 'p1', conversationId: 'c1', predecessorTaskId: null, subject: '写诗', prompt: 'p' }),
-      status: 'completed',
-      result: '诗已写好',
-      artifacts: ['poem.md'],
-    }
+describe('deliveryNotice 文件和卡片交付', () => {
+  const task: TaskRecord = {
+    ...createTask({ id: 't1', parentSessionId: 'p1', conversationId: 'c1', predecessorTaskId: null, subject: '写诗', prompt: 'p' }),
+    status: 'completed',
+    result: '诗已写好',
+  }
+
+  it('有文件时要求先用 present 交付', () => {
     const conv = createConversation({ id: 'c1', childSessionId: 's1', parentSessionId: 'p1', title: '写诗', workspaceName: 'poem-markdown' })
-    const text = deliveryNotice(task, conv)
+    const text = deliveryNotice({ ...task, artifacts: ['poem.md'] }, conv)
     expect(text).toContain('poem-markdown/poem.md')
     expect(text).toContain('回复前必须调用 present 交付')
     expect(text).toContain('路径仅供 present 使用，不要写进正文')
     expect(text).toContain('紧扣用户原始需求，只说结果，不补充执行过程')
-    expect(text).toContain('dsh-ui 围栏原封不动')
+    expect(text).not.toContain('dsh-ui')
+  })
+
+  it('把复述要求紧贴卡片围栏，有文件才附上 present 的提示', () => {
+    const uiRef = 'ui_12345678-1234-1234-1234-123456789abc'
+    const cardNotice = '最终回复必须逐字包含下面完整的 dsh-ui 围栏。卡片已回答用户问题时，直接输出围栏即可。\n\n'
+      + `\u0060\u0060\u0060dsh-ui\n${uiRef}\n\u0060\u0060\u0060`
+    const cardOnly = deliveryNotice({ ...task, uiRef, artifacts: [] })
+    expect(cardOnly.endsWith(cardNotice)).toBe(true)
+    expect(cardOnly).not.toContain('present')
+
+    const withFile = deliveryNotice({ ...task, uiRef, artifacts: ['poem.md'] })
+    expect(withFile).toContain('回复前必须调用 present 交付')
+    expect(withFile.endsWith(cardNotice)).toBe(true)
   })
 })
 

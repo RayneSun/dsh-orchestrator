@@ -10,9 +10,10 @@ export class StateError extends Error {
 }
 
 const transitions: Record<TaskStatus, readonly TaskStatus[]> = {
-  queued: ['running', 'input_required', 'completed', 'failed', 'interrupted'],
-  running: ['running', 'input_required', 'completed', 'failed', 'interrupted'],
-  input_required: ['running', 'input_required'],
+  queued: ['running', 'input_required', 'paused', 'completed', 'failed', 'interrupted'],
+  running: ['running', 'input_required', 'paused', 'completed', 'failed', 'interrupted'],
+  input_required: ['running', 'input_required', 'paused'],
+  paused: ['running', 'failed', 'interrupted'],
   completed: [],
   failed: [],
   interrupted: [],
@@ -73,6 +74,35 @@ export function awaitingConversation(conv: ConversationRecord, at = new Date().t
   return { ...touch(conv, at), state: 'input_required' }
 }
 
+export function pauseConversation(conv: ConversationRecord, taskId: string, at: string): ConversationRecord {
+  return { ...touch(conv, at), state: 'paused', activeTaskId: taskId, lastTaskId: taskId }
+}
+
+export function pauseTask(task: TaskRecord, details: Omit<NonNullable<TaskRecord['pause']>, 'pausedAt'>,
+  source: NonNullable<TaskRecord['pauseSource']>, at: string): TaskRecord {
+  if (!canTransition(task.status, 'paused')) throw new StateError('invalid_task_transition', 'task cannot pause')
+  return {
+    ...touch(task, at), status: 'paused', startedAt: task.startedAt ?? task.createdAt,
+    pause: { ...details, pausedAt: at }, pauseSource: source,
+    questionRequestId: undefined, pendingRequests: undefined, delivery: undefined,
+  }
+}
+
+function endPause(task: TaskRecord, at: string): TaskRecord {
+  if (!task.pause) return task
+  const elapsed = Date.parse(at) - Date.parse(task.pause.pausedAt)
+  return {
+    ...task, pause: undefined, pauseSource: undefined,
+    pausedMs: (task.pausedMs ?? 0) + (Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0),
+  }
+}
+
+export function resumeTask(task: TaskRecord, at: string): TaskRecord {
+  if (task.status !== 'paused') throw new StateError('invalid_task_transition', 'task is not paused')
+  return { ...touch(endPause(task, at), at), status: 'running', lastResumedAt: at,
+    startedAt: task.startedAt ?? task.createdAt }
+}
+
 export function settleConversation(
   conv: ConversationRecord,
   task: TaskRecord,
@@ -119,6 +149,7 @@ function withTerminalDelivery(task: TaskRecord, status: TaskStatus): TaskRecord[
 export function deliveryEnabledFor(toggles: DeliveryToggles | undefined, status: TaskStatus): boolean {
   const resolved = toggles ?? defaultDeliveryToggles
   switch (status) {
+    case 'paused':
     case 'input_required': return false
     case 'completed': return resolved.completed
     case 'failed': return resolved.failed
@@ -157,8 +188,9 @@ export function transitionTask(task: TaskRecord, input: TaskTransitionInput, at 
   const isFailed = input.status === 'failed'
   const isCompleted = input.status === 'completed'
   const terminal = isTerminal(input.status)
+  const updated = task.status === 'paused' && input.status === 'running' ? resumeTask(task, at) : touch(endPause(task, at), at)
   return {
-    ...touch(task, at),
+    ...updated,
     status: input.status,
     header: input.header ?? task.header,
     progressNote: input.progressNote ?? task.progressNote,
@@ -184,7 +216,7 @@ export function failTask(
 ): TaskRecord {
   if (!isUnfinishedTask(task.status)) return task
   return {
-    ...touch(task, at),
+    ...touch(endPause(task, at), at),
     status: 'failed',
     questionRequestId: undefined,
     pendingRequests: undefined,
@@ -199,7 +231,7 @@ export function failTask(
 export function interruptTaskAfterRestart(task: TaskRecord, at = new Date().toISOString()): TaskRecord {
   if (!isUnfinishedTask(task.status)) return task
   return {
-    ...touch(task, at),
+    ...touch(endPause(task, at), at),
     status: 'interrupted',
     questionRequestId: undefined,
     pendingRequests: undefined,
@@ -213,7 +245,7 @@ export function interruptTaskAfterRestart(task: TaskRecord, at = new Date().toIS
 export function interruptTaskForRevision(task: TaskRecord, reason: string, at = new Date().toISOString()): TaskRecord {
   if (!isUnfinishedTask(task.status)) return task
   return {
-    ...touch(task, at),
+    ...touch(endPause(task, at), at),
     status: 'interrupted',
     questionRequestId: undefined,
     pendingRequests: undefined,

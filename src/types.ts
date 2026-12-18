@@ -3,8 +3,8 @@ import { readWorkerBinding, workerTypePattern } from './workers/catalog.ts'
 import { normalizeTimePoint, resolveScheduleTimes } from './schedule-time.ts'
 export { normalizeTimePoint, normalizeDateOnly, isDateOnly, resolveScheduleTimes, scheduleConsistencyError } from './schedule-time.ts'
 
-const conversationStates = ['provisioning', 'running', 'idle', 'input_required', 'failed'] as const
-const taskStatuses = ['queued', 'running', 'input_required', 'completed', 'failed', 'interrupted'] as const
+const conversationStates = ['provisioning', 'running', 'idle', 'input_required', 'paused', 'failed'] as const
+const taskStatuses = ['queued', 'running', 'input_required', 'paused', 'completed', 'failed', 'interrupted'] as const
 export const activeTaskStatuses = ['queued', 'running'] as const
 /** 真正结束 TaskRun 的状态；input_required 仍在同一轮阻塞等待。 */
 export const terminalTaskStatuses = ['completed', 'failed', 'interrupted'] as const
@@ -24,6 +24,7 @@ export const defaultDeliveryToggles: DeliveryToggles = {
 export const blockReasonCodes = ['permission_denied', 'configuration', 'dependency', 'network', 'resource', 'runtime'] as const
 
 const trimmed = z.string().trim().min(1)
+const taskPauseSchema = z.object({ reason: trimmed, instruction: trimmed, pausedAt: z.string() }).strict()
 const taskPromptSchema = z.string().regex(/\S/u, '任务需求不能为空')
 
 const now = () => new Date().toISOString()
@@ -280,6 +281,13 @@ const baseTaskSchema = z.object({
   questions: storedQuestionsSchema.optional(),
   questionRequestId: trimmed.optional(), // 旧版请求标识，仅兼容历史记录
   pendingRequests: z.array(z.object({ requestId: trimmed, title: z.string() }).strict()).optional(),
+  pause: taskPauseSchema.optional(),
+  pauseSource: z.object({
+    eventId: trimmed,
+    queuedMessageIds: z.array(trimmed),
+  }).strict().optional(),
+  pausedMs: z.number().int().nonnegative().optional(),
+  lastResumedAt: z.string().optional(),
   /** 旧版任务的只读作答留痕。 */
   answers: z.array(questionAnswerSchema).max(10).optional(),
   /** completed 终态的简短结论。结构化明细和制品见 uiRef 与 artifacts。 */
@@ -332,7 +340,7 @@ export type TaskRecord = z.infer<typeof baseTaskSchema>
 export type TaskStatus = TaskRecord['status']
 export type BlockReasonCode = (typeof blockReasonCodes)[number]
 
-const snapshotTaskSchema = taskSchema.omit({ settlement: true, questionRequestId: true }).extend({
+const snapshotTaskSchema = taskSchema.omit({ settlement: true, questionRequestId: true, pauseSource: true }).extend({
   /** 由关联 scheduleIds 与原生活动定时任务实时推导，不落库；无活动关联明确返回 false。 */
   hasActiveSchedule: z.boolean().default(false),
 })

@@ -84,12 +84,13 @@ npm pack --pack-destination dist
 ### 状态机（src/types.ts + src/state-machine.ts）
 
 - 新建 Conversation 必须在主会话 cwd 下创建唯一子目录（同名冲突递增 `-N` 后缀），`meta.cwd` 写入 session header，冷恢复后不变；复用 Conversation 不换目录。新建派发必须提供 `workspaceName`（`workspaceNameSchema` 强制英文小写 slug），经 `src/workspaces.ts` 清洗后落盘。
-- Task 状态：`queued / running / input_required / completed / failed / interrupted`（Worker 只主动上报 running/completed/failed）。
+- Task 状态：`queued / running / input_required / paused / completed / failed / interrupted`（Worker 只主动上报 running/completed/failed）。
+  - `paused`：业务工具完成交接并正常结束本轮。保留活动任务，等原子会话的新真人输入；重启保留，暂停不回投。
   - `input_required`：只表示 Worker 需要用户补充信息/选择，或需要用户接管浏览器、系统安全界面；由 Core 待答请求投影 `pendingRequests`。
   - `failed`：普通失败与系统阻碍统一；系统阻碍用顶层 `reasonCode`（permission_denied/configuration/dependency/network/resource/runtime）标记。
   - `interrupted`：被改单接管或用户手动停止。改单接管不投递；用户手动停止需要投递一条非失败通知，工作流回 `idle` 可继续派发。
   - 只有 `completed / failed / interrupted` 允许带 delivery；interrupted 是否挂起由具体路径决定（`terminalTaskStatuses`）。Worker 主动 failed 后 Conversation 回 idle；只有 Host 级致命错误（如子会话启动失败/持久化记录缺失）才额外 failConversation。
-- Conversation 状态：`provisioning / running / idle / input_required / failed`。
+- Conversation 状态：`provisioning / running / idle / input_required / paused / failed`。
 - 终态投递（delivery outbox）由状态机在迁移时统一挂起，**不要**在创建任务或别处预挂 `delivery: pending`（否则看板对运行中任务误报"同步中"）。
 - **终态投递开关**：`OrchestratorService.static Config`（schemastery）声明 3 个 volatile 布尔（deliverOnCompleted/Failed/Interrupted，默认全部 true；input_required 恒不投递，无对应开关或死字段）。volatile 改动经 loader `_commitVolatile` 即时生效、不重启 fiber；服务构造器第二参数接收 volatile 引用（`.get()` 实时读）。判定收敛在纯函数 `deliveryEnabledFor(toggles, status)` 与 `gateTaskDelivery(task, toggles)`（state-machine.ts），挂接点：reportFromWorker 两处 transitionTask 后、onWorkerTurnEnd（manual_stop/failed）、failLaunch、deliverPendingTask 兜底（关闭时清掉存量 pending，不补投）。语义分界：开关只影响"消息是否回投主会话"，上报的状态与进展总是持久化并更新 roster/看板——silent 是整会话不投，开关是按状态不投。
 - **Worker 默认模型**：Config 另有 volatile `workerProvider/workerModel/workerReasoningEffort`（空串=未设置）；设置卡片从 `remote.session.modelCatalog()` 渲染模型与推理强度下拉框。新 common Worker 优先使用目录中可用的默认设置，否则沿用 Lead pending → 最近请求头 → 全局默认；旧 common Worker 仅在原模型明确不在目录时通过 `agent.model.current()/select()` 检查/重选，目录查询失败不乱切换，也不重建会话。
@@ -103,6 +104,7 @@ npm pack --pack-destination dist
 - 中断：`agent.cancel({kind:'parent'})`（fire-and-return，单独 try/catch，失败不拖垮新任务）。
 - 完成驱动：监听子会话 `turn/end`。`classifyWorkerTurnEnd`：`aborted.reason.kind=user` → 用户手动停止（interrupted + 投递非失败通知）；`kind=parent` → 改单中断。无终态上报就结束的轮次按失败处理。
 - 等待管理由 Core 负责。同一个请求在 Worker 和看板接受首份有效答案。新待答自动展开侧边栏，用户从看板点击问题后打开答题框。旧执行撤销后拒绝迟到答复。重启时 queued/running/input_required 任务恢复为 interrupted，Conversation 回 idle。
+- 暂停使用 Core `orchestrator.task.paused@1`，由 Host 核对当前根调用、成功交接回执和正常轮次结束。原子会话从 inbox 认领合格真人消息时，同步为原任务装配新代次及上报工具，时序须早于 DSH 捕获 ToolStep。消息实际入轮后提交 running，首轮推理等待提交成功。
 
 ### 改单（同一工作流补充/修改需求）时序
 

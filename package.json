@@ -1,6 +1,6 @@
 {
   "name": "@cmjt/dsh-orchestrator",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "DSH 主控助理编排插件：Lead 通过持久子会话和 TaskRun 分发后台任务",
   "type": "module",
   "main": "./lib/index.js",
@@ -29,7 +29,9 @@
     "test": "vitest run",
     "pack:dry": "npm pack --dry-run",
     "pack:dist": "pnpm build && pnpm verify:packaging && node -e \"require('node:fs').mkdirSync('dist',{recursive:true})\" && npm pack --pack-destination dist",
-    "verify:packaging": "node scripts/verify-packaging.mjs"
+    "verify:packaging": "node scripts/verify-packaging.mjs",
+    "build:demo": "node docs/demo/build.mjs",
+    "demo": "node docs/demo/serve.mjs"
   },
   "dependencies": {
     "@fullcalendar/react": "7.1.5",

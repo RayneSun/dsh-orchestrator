@@ -29,7 +29,7 @@ interface BoardProps {
 }
 
 const convStateLabels: Record<string, string> = {
-  provisioning: '启动中', running: '进行中', idle: '空闲', input_required: '待你操作', failed: '失败',
+  provisioning: '启动中', running: '进行中', idle: '空闲', input_required: '待你操作', paused: '任务暂停', failed: '失败',
 }
 
 type BoardQuestion = { sessionId: string; requestId: string; title: string }
@@ -157,6 +157,14 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
     }
   }, [remoteEvents, showToast])
 
+  const openChildSession = async (childSessionId: string) => {
+    try {
+      await uiWorkspace.openSession(childSessionId)
+    } catch (err) {
+      showToast(`打开子会话失败：${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
   // 用户画勾/取消日程：走 RPC 持久化后立刻刷新看板（用户/Worker 双向同步同一张表）。
   const toggleSchedule = useCallback(async (schedule: ScheduleSnapshot) => {
     try {
@@ -184,10 +192,14 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
   </CardDialog>
 
   if (inactive && closeTab) return null
+  const header = <>
+    <p className="dsho-demo-notice" role="note">本页面是demo 看板，仅用于展示能提供的字段。<strong>不建议作为最终的交互页面！</strong></p>
+    <h2 className="dsho-title">任务看板{!error && snapshot?.conversations.length ? ` · ${snapshot.conversations.length} 个子会话` : ''}</h2>
+  </>
   if (!sessionId || error || !snapshot) {
     return <div className="dsho-board">
+      {header}
       {dialog}
-      <h2 className="dsho-title">任务看板</h2>
       {error
         ? <p className="dsho-empty dsho-error" role="alert">{error}</p>
         : <p className="dsho-empty">{sessionId ? '正在加载任务看板…' : '无法确定主会话 ID。'}</p>}
@@ -195,8 +207,8 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
   }
   if (snapshot.conversations.length === 0) {
     return <div className="dsho-board">
+      {header}
       {dialog}
-      <h2 className="dsho-title">任务看板</h2>
       <div className="dsho-empty">还没有子会话。向主控助理提出需要执行的任务后，这里会显示每个子会话的状态和任务进度。</div>
     </div>
   }
@@ -209,15 +221,16 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
   // 未读提醒点：停留在日程页时，若有任务晚于最近一次看板查看时间更新则亮起（颜色跟最新任务状态）。
   const latestTask = [...snapshot.tasks].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0]
   const hasUnseen = tab === 'sched' && Boolean(latestTask && Date.parse(latestTask.updatedAt) > lastSeenAt.current)
-  const notifKind = latestTask?.status === 'failed' ? 'failed' : latestTask?.status === 'input_required' ? 'input_required' : 'running'
+  const latestStatus = latestTask?.status
+  const notifKind = latestStatus === 'failed' || latestStatus === 'input_required' || latestStatus === 'paused' ? latestStatus : 'running'
   const switchTab = (next: 'board' | 'sched'): void => {
     setTab(next)
     if (next === 'board') lastSeenAt.current = Date.now()
   }
 
   return <div className="dsho-board">
+    {header}
     {dialog}
-    <h2 className="dsho-title">任务看板 · {snapshot.conversations.length} 个子会话</h2>
     <div className="dsho-tabs" role="tablist">
       <button type="button" role="tab" aria-selected={tab === 'board'} className={`dsho-tab${tab === 'board' ? ' on' : ''}`} onClick={() => switchTab('board')}>
         {hasUnseen && <span className={`dsho-notif dsho-notif-${notifKind}`} />}
@@ -244,13 +257,14 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
         || tasks.some(task => (activeTaskStatuses as readonly string[]).includes(task.status))
       // 会话头徽标跟随最新一轮任务；无任务时回退会话状态。
       const headState = latest ? latest.status : conv.state
-      const collapsed = collapsedOverride[conv.id] ?? !active
+      const paused = latest?.status === 'paused'
+      const collapsed = collapsedOverride[conv.id] ?? !(active || paused)
       const toggle = (): void => setCollapsedOverride(prev => ({ ...prev, [conv.id]: !collapsed }))
       const questions = questionsByConversation.get(conv.id) ?? []
       const awaitingInput = questions.length > 0
       const convSchedules = schedulesByConversation.get(conv.id) ?? []
       return <section
-        className={`dsho-conv${active && !awaitingInput ? ' dsho-conv-active' : ''}${collapsed ? ' dsho-conv-collapsed' : ''}${awaitingInput ? ' dsho-conv-attention' : ''}`}
+        className={`dsho-conv${active && !awaitingInput && !paused ? ' dsho-conv-active' : ''}${collapsed ? ' dsho-conv-collapsed' : ''}${awaitingInput ? ' dsho-conv-attention' : ''}${paused ? ' dsho-conv-paused' : ''}`}
         key={conv.id}
       >
         <header
@@ -259,27 +273,28 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
           tabIndex={0}
           aria-expanded={!collapsed}
           onClick={toggle}
-          onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle() } }}
+          onKeyDown={event => { if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); toggle() } }}
         >
           <span className="dsho-chevron" aria-hidden />
           {silentConv && <TagChip kind="silent" title="静默工作流：终态不会通知主会话" />}
           {conv.hasActiveSchedule && <TagChip kind="scheduled" title="本会话有活动定时任务，到点在子会话触发" />}
           <span className="dsho-convTitle" title={conv.title}>{conv.title}</span>
           <span className={`dsho-badge dsho-badge-${headState}`}>{taskStatusLabels[headState] ?? convStateLabels[headState] ?? headState}</span>
-          <button className="dsho-open" type="button" onClick={event => {
+          {!paused && <button className="dsho-open" type="button" onClick={event => {
             event.stopPropagation()
-            try {
-              // Worker 是一级根会话（无 subagent 血统），必须按普通会话打开；
-              // 用 parent+child 的 subagent 寻址会被平台鉴权拒绝（subagent/unauthorized）。
-              const opened = uiWorkspace.openSession(conv.childSessionId)
-              Promise.resolve(opened).catch(err => {
-                setError(err instanceof Error ? err.message : String(err))
-              })
-            } catch (err) {
-              setError(err instanceof Error ? err.message : String(err))
-            }
-          }}>打开子会话</button>
+            void openChildSession(conv.childSessionId)
+          }}>打开子会话</button>}
         </header>
+        {paused && <div className="dsho-pause">
+          <b>{latest.pause?.reason || '等待你处理'}</b>
+          <p>{latest.pause?.instruction || '在原会话中处理，发送消息后将继续。'}</p>
+          <button type="button" onClick={() => void openChildSession(conv.childSessionId)}>
+            打开子会话 <span aria-hidden>↗</span>
+          </button>
+        </div>}
+        {latest?.status === 'running' && latest.lastResumedAt && <p className="dsho-resumed">
+          已从历史会话恢复 <time dateTime={latest.lastResumedAt}>{shortTime(latest.lastResumedAt)}</time>
+        </p>}
         {/* 折叠态也恒显：问题卡 + 用户待办（会话头之下、任务区之外） */}
         {questions.map(question => <button key={questionKey(question)} type="button"
           className="dsho-ask dsho-askEntry" onClick={() => {

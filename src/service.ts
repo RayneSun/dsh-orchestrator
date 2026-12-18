@@ -40,10 +40,11 @@ import { registerModuleContext } from './workers/module-context.ts'
 import { acquireStandardScope, installStandardTools } from './workers/standard-capabilities.ts'
 import { commonWorkerCoreTools, commonWorkerToolNames } from './capabilities.ts'
 import { discardRecoveredDispatches, WorkerExecutions, type WorkerExecution } from './workers/execution.ts'
-import { inspectWorkerArtifact, matchesWorkerArtifact, presentedPaths, workerNoticeIds, type Presented } from './workers/artifact-delivery.ts'
+import { inspectWorkerArtifact, matchesWorkerArtifact, presentedPaths, resolveWorkerArtifactFiles, workerNoticeIds, type Presented } from './workers/artifact-delivery.ts'
 import { normalizeCompletedDisplay } from './workers/completed-display.ts'
 import { isWorkerReportTool, registerWorkerTools, sharedJsonOutput } from './workers/tools.ts'
-import { pendingWorkerRequests, requireInteractionCore, revokeWorkerInteraction, taskStatusEvent } from './interaction.ts'
+import { pendingWorkerRequests, requireInteractionCore, revokeWorkerInteraction, taskStatusEvent,
+  taskPausedEvent, taskPauseInput, workerPause } from './interaction.ts'
 import { capabilitySection, installPromptPolicy } from './workers/prompt-policy.ts'
 import { normalizeProgressSteps } from './progress.ts'
 import { readModelAttribution, withModelAttribution } from './model-info.ts'
@@ -61,6 +62,9 @@ import {
   failTask,
   interruptTaskAfterRestart,
   awaitingConversation,
+  pauseConversation,
+  pauseTask,
+  resumeTask,
   settleConversation,
   startConversation,
   deliveryEnabledFor,
@@ -181,6 +185,9 @@ function rosterExcerpt(value: string | undefined, limit = 80): string {
 function rosterTaskSegment(active: TaskRecord | undefined, last: TaskRecord | undefined): string {
   const task = active ?? last
   if (!task) return ''
+  if (task.status === 'paused') {
+    return `｜任务暂停：${rosterExcerpt(task.pause?.reason) || '等待用户在原会话处理'}`
+  }
   if (task.status === 'input_required') {
     const titles = task.pendingRequests?.map(item => item.title) ?? task.questions?.map(item => item.question) ?? []
     const text = rosterExcerpt(titles.slice(0, 2).join('；'), 100)
@@ -296,6 +303,9 @@ export class OrchestratorService extends TypertRemoteService {
     this.ready = this.start()
   }
 
+  /** Business tools use this version before initiating a managed handoff. */
+  get taskPauseProtocolVersion(): 1 { return 1 }
+
   /** Host-only checks for a specialist preset's policy. */
   admitsWorkerMessage(agent: Agent, messageId: WorkerExecution['messageId']): boolean {
     return this.workerExecutions.get(agent.session.id)?.admitsDispatch(messageId) === true
@@ -360,8 +370,9 @@ export class OrchestratorService extends TypertRemoteService {
       await this.refreshBundleModules(false)
       await this.registerPresets()
       this.hostCtx.effect(() => {
-        const offStatuses = Object.entries(taskReportInputSchemas).map(([status, schema]) =>
-          core.registerStatus(taskStatusEvent(status as TaskReportStatus), 1,
+        const offStatuses = [[taskPausedEvent, taskPauseInput] as const,
+          ...Object.entries(taskReportInputSchemas).map(([status, schema]) => [taskStatusEvent(status as TaskReportStatus), schema] as const),
+        ].map(([event, schema]) => core.registerStatus(event, 1,
             payload => schema.safeParse(payload).error?.message))
         const offPreset = this.hostCtx.on('agent-preset/selected', sessionId => {
           const agent = this.hostCtx.agents.get(sessionId as SessionId)
@@ -398,7 +409,8 @@ export class OrchestratorService extends TypertRemoteService {
             const conv = this.conversationByChild(String(sessionId))
             const active = conv?.activeTaskId ? this.taskById(conv.activeTaskId) : undefined
             if (!conv || !active || !isUnfinishedTask(active.status)) return rest
-            return [{ kind: 'orchestrator', items: [{ id: conv.id, label: `任务进行中：${active.subject}` }] }, ...rest]
+            const label = active.status === 'paused' ? '任务暂停' : '任务进行中'
+            return [{ kind: 'orchestrator', items: [{ id: conv.id, label: `${label}：${active.subject}` }] }, ...rest]
           })
         this.recoveryTimer = setInterval(() => { void this.recoverDeliveries() }, RECOVERY_INTERVAL_MS)
         this.recoveryTimer.unref()
@@ -474,7 +486,7 @@ export class OrchestratorService extends TypertRemoteService {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .map(task => {
         const active = this.activeScheduleIds.get(byId.get(task.conversationId)!.childSessionId)
-        const { settlement: _receipt, questionRequestId: _legacyRequestId, ...record } = task
+        const { settlement: _receipt, questionRequestId: _legacyRequestId, pauseSource: _pauseSource, ...record } = task
         return { ...record, hasActiveSchedule: task.scheduleIds.some(id => active?.has(id)) }
       })
     const schedules = [...this.schedules().entries()]
@@ -983,11 +995,24 @@ export class OrchestratorService extends TypertRemoteService {
       this.workerExecutions.delete(childSessionId)
     })
     this.keep(agent, scoped.on('agent/inbox/claimed', ({ agent: owner, message, turn }) => {
-      if (owner === agent) executions.claim(message, turn, timestamp())
+      if (owner !== agent) return
+      const resume = message.source.kind === 'user' ? this.workerContinuation(childSessionId, executions) : undefined
+      // The loop captures ToolStep and the system prompt immediately after claiming the inbox.
+      executions.claim(message, turn, timestamp(), resume)
     }))
-    this.keep(agent, scoped.on('agent/pre-step', async ({ agent: owner, step }, next) => {
+    this.keep(agent, scoped.on('agent/pre-step', async ({ agent: owner, turn, step }, next) => {
+      const continuation = owner === agent && step === 1 ? executions.continuation(turn) : undefined
       const decision = await next()
       if (owner !== agent || decision.kind !== 'enter') return decision
+      if (continuation) {
+        await executions.endingPause?.commit
+        const resume = this.workerContinuation(childSessionId, executions)
+        if (executions.active() !== continuation || resume?.source.eventId !== continuation.resumeFrom
+          || resume?.taskId !== continuation.origin.taskId
+          || !decision.messages.some(message => message.id === continuation.messageId && message.source.kind === 'user')) {
+          return { kind: 'reject' }
+        }
+      }
       const messages = decision.messages.filter(message => message.source.kind !== 'orchestrator' || executions.admitsDispatch(message.id))
       if (messages.length === decision.messages.length) return decision
       const hasInput = messages.some(message => (message.source.kind as string) !== 'runtime-context')
@@ -1008,6 +1033,10 @@ export class OrchestratorService extends TypertRemoteService {
       if (options.sessionId === agent.session.id) {
         const execution = executions.active()
         if (execution?.origin.taskId && !execution.entered) throw new Error('派发消息未进入当前 Worker 轮次')
+        if (execution?.resumeCommit) {
+          await execution.resumeCommit
+          execution.controller.signal.throwIfAborted()
+        }
       }
       yield* next()
     }))
@@ -1019,10 +1048,24 @@ export class OrchestratorService extends TypertRemoteService {
     this.keep(agent, scoped.on('tools/result', (exec, result) => {
       if (exec.agent !== agent) return
       const execution = executions.active()
+      if (execution?.entered && execution.origin.taskId && !result.isError && result.concludesTurn && !isWorkerReportTool(exec.definition)
+        && !exec.signal.aborted && exec.callId === exec.rootCallId && execution.rootCalls.has(exec.callId)) {
+        const queued = [...agent.inbox.nextTurn, ...agent.inbox.nextStep]
+          .filter(message => message.source.kind === 'user').map(message => message.id)
+        const concludingCalls = execution.concludingCalls ??= new Map()
+        concludingCalls.set(exec.callId, queued)
+      }
       for (const [id, registration] of execution?.artifacts ?? []) {
         if (registration.artifact.callId !== exec.callId || registration.artifact.rootCallId !== exec.rootCallId) continue
         if (result.isError) execution.artifacts.delete(id)
         else registration.succeeded = true
+      }
+      if (exec.name === 'task_completed' && isWorkerReportTool(exec.definition) && !result.isError
+        && result.concludesTurn && !exec.signal.aborted && execution?.entered && execution.rootCalls.has(exec.rootCallId)) {
+        const files = execution.completedFiles?.filter(path => !execution.presentedFiles?.has(path))
+        if (files?.length) agent.session.append('deliverables/presented', {
+          turn: execution.turn, callId: exec.callId, files: files.map(path => ({ path })),
+        })
       }
       if (exec.name !== 'schedule_create') return
       void this.bindScheduleCreateResult(childSessionId, exec, result).catch(error => {
@@ -1066,6 +1109,7 @@ export class OrchestratorService extends TypertRemoteService {
     const taskId = conv ? this.executionTaskId(conv, execution) : undefined
     if (!conv || !taskId) return
     const steps = normalizeProgressSteps(rawTodos)
+    execution.progressSteps = steps
     this.pendingTodoSteps.set(childSessionId, { taskId, steps, execution })
     const existing = this.todoTimers.get(childSessionId)
     if (existing) clearTimeout(existing)
@@ -1173,6 +1217,7 @@ export class OrchestratorService extends TypertRemoteService {
               status: task.status,
               ...task.progressNote ? { progressNote: task.progressNote } : {},
               ...task.pendingRequests?.length ? { pendingRequests: task.pendingRequests } : {},
+              ...task.pause ? { pause: task.pause } : {},
               ...task.result ? { answer: task.result } : {},
               ...task.artifacts?.length ? { artifacts: task.artifacts } : {},
               ...task.error ? { error: task.error, ...task.reasonCode ? { reasonCode: task.reasonCode } : {} } : {},
@@ -1282,10 +1327,10 @@ export class OrchestratorService extends TypertRemoteService {
 
       const reason = new Error('任务已被新需求接管，停止等待用户作答')
       const executions = this.workerExecutions.get(existing.childSessionId)
-      const revoked = predecessor || executions?.active()
-        ? executions?.invalidate(reason)
-        : undefined
-      if (predecessor || revoked) {
+      const revoked = predecessor?.status === 'paused'
+        ? executions?.invalidate(reason, predecessor.id)
+        : predecessor || executions?.active() ? executions?.invalidate(reason) : undefined
+      if (revoked || predecessor && predecessor.status !== 'paused') {
         // cancel 本身失败不应拖垮新任务：取消当前轮次后照常注入，新需求在旧轮次收敛后运行。
         try {
           await this.interruptWorker(existing.childSessionId)
@@ -1591,12 +1636,48 @@ export class OrchestratorService extends TypertRemoteService {
     })
   }
 
+  private workerContinuation(childSessionId: string, executions: WorkerExecutions) {
+    const taskId = this.conversationByChild(childSessionId)?.activeTaskId
+    if (!taskId) return
+    const ending = executions.endingPause
+    if (ending?.taskId === taskId) return ending
+    const task = this.taskById(taskId)
+    if (task?.status === 'paused' && task.pauseSource) return { taskId, source: task.pauseSource }
+  }
+
+  private async commitWorkerResume(childSessionId: string, execution: WorkerExecution): Promise<void> {
+    await this.serialize(async () => {
+      this.requireWorkerExecution(childSessionId, execution)
+      const conv = this.conversationByChild(childSessionId)
+      const task = execution.origin.taskId && this.taskById(execution.origin.taskId)
+      if (!conv || !task || conv.activeTaskId !== task.id || task.status !== 'paused'
+        || task.pauseSource?.eventId !== execution.resumeFrom) throw new Error('当前任务已无法续接')
+      const at = timestamp()
+      const resumed = resumeTask(task, at)
+      try {
+        await this.putPair(activateConversation(conv, task.id, at), resumed)
+      } catch (error) {
+        if (this.taskById(task.id)?.revision === resumed.revision) await this.tasks().put(task.id, task)
+        throw error
+      }
+    })
+  }
+
   private onWorkerSessionEvent(childSessionId: string, event: SessionEvent): void {
     const executions = this.workerExecutions.get(childSessionId)
     if (!executions) return
     switch (event.type) {
       case 'turn/start': executions.start(event.data.turn); return
-      case 'user/message': executions.enter(event.data.id); return
+      case 'user/message': {
+        const execution = executions.enter(event.data.id)
+        if (execution?.resumeFrom) {
+          execution.resumeCommit = this.commitWorkerResume(childSessionId, execution)
+          void execution.resumeCommit.catch(error => {
+            this.hostCtx.logger.warn(`orchestrator: resume worker task failed: ${String(error)}`)
+          })
+        }
+        return
+      }
       case 'assistant/message': {
         const execution = executions.active()
         if (execution?.entered && execution.turn === event.data.turn) {
@@ -1610,15 +1691,36 @@ export class OrchestratorService extends TypertRemoteService {
         return
       }
       case 'tool/call': executions.rootCall(event.data.turn, event.data.callId); return
+      case 'deliverables/presented': {
+        const execution = executions.active()
+        if (execution?.turn === event.data.turn && execution.presentedFiles) {
+          for (const file of event.data.files) execution.presentedFiles.add(file.path)
+        }
+        return
+      }
       case 'step/end': executions.endStep(event.data.turn); return
       case 'turn/end': {
         const execution = executions.finish(event.data.turn)
         this.queueScheduleMarkSync()
         if (!execution) return
-        if (!execution.origin.taskId) return
+        if (!execution.origin.taskId || execution.resumeFrom && !execution.entered) return
         const cause = execution.revoked ? 'revision' : classifyWorkerTurnEnd(event.data.reason)
-        void this.settleWorkerTurn(childSessionId, cause, execution.origin.taskId, execution.model).catch(error => {
+        let pause: ReturnType<typeof workerPause>
+        if (!cause && event.data.reason?.kind === 'completed' && execution.concludingCalls?.size) {
+          try { pause = workerPause(requireInteractionCore(this.hostCtx), childSessionId, execution) }
+          catch (error) { this.hostCtx.logger.warn(`orchestrator: read worker pause failed: ${String(error)}`) }
+        }
+        const commit = this.settleWorkerTurn(childSessionId, cause, execution.origin.taskId, execution.model,
+          pause && { ...pause, progressSteps: execution.progressSteps })
+        // A new turn can claim its message before asynchronous turn/end persistence finishes.
+        if (pause) {
+          executions.endingPause = { taskId: execution.origin.taskId, source: pause.source, commit }
+          executions.closeInteractions(execution)
+        }
+        void commit.catch(error => {
           this.hostCtx.logger.warn(`orchestrator: worker turn/end handler failed: ${String(error)}`)
+        }).finally(() => {
+          if (executions.endingPause?.commit === commit) executions.endingPause = undefined
         })
       }
     }
@@ -1654,7 +1756,7 @@ export class OrchestratorService extends TypertRemoteService {
       if (!execution?.entered || !taskId || this.workerExecutions.get(childSessionId) !== executions) return
       const conv = this.conversationByChild(childSessionId)
       const task = this.taskById(taskId)
-      if (!task || !conv || conv.activeTaskId !== taskId || !isUnfinishedTask(task.status)) return
+      if (!task || !conv || conv.activeTaskId !== taskId || task.status === 'paused' || !isUnfinishedTask(task.status)) return
       const pendingRequests = pendingWorkerRequests(requireInteractionCore(this.hostCtx), childSessionId, execution)
         .map(request => ({ requestId: request.requestId, title: request.card.title }))
       if (JSON.stringify(task.pendingRequests ?? []) === JSON.stringify(pendingRequests)) return
@@ -1706,6 +1808,7 @@ export class OrchestratorService extends TypertRemoteService {
         return { ok: true as const, status: previous.status, todos: todoProjection(this.schedulesOf(conv.id)) }
       }
       if (conv.activeTaskId !== taskId) throw new Error('当前派发任务已结束或被接管')
+      if (previous.status === 'paused') throw new Error('当前任务尚未恢复')
       if (input.status === 'completed' && input.uiRef) {
         const display = core.resolveDisplay(childSessionId, input.uiRef)
         if (!display || display.sessionId !== childSessionId || !execution.rootCalls.has(display.rootCallId)
@@ -1716,14 +1819,24 @@ export class OrchestratorService extends TypertRemoteService {
       if (fingerprint && (previous.status === 'input_required' || pendingWorkerRequests(core, childSessionId, execution).length)) {
         throw new Error('仍有用户请求待答')
       }
+      let completedFiles: Map<string, string> | undefined
+      if (input.status === 'completed' && input.artifacts?.length) {
+        const workspace = conv.workspaceDir ?? exec.agent?.session.header.cwd
+        if (!workspace) throw new Error('当前子会话没有可交付文件的工作区')
+        completedFiles = await resolveWorkerArtifactFiles(workspace, input.artifacts)
+        this.requireWorkerExecution(childSessionId, execution, exec.signal)
+      }
+      const reportedArtifacts = completedFiles && [...completedFiles.values()]
       const update = await core.bind(exec).push({
-        status: taskStatusEvent(status), version: 1, idempotencyKey: exec.callId, payload: report,
+        status: taskStatusEvent(status), version: 1, idempotencyKey: exec.callId,
+        payload: reportedArtifacts ? { ...report, artifacts: reportedArtifacts } : report,
       })
       if (update.status === 'rejected') throw new Error(`Core 未接受任务状态：${update.message}`)
       this.requireWorkerExecution(childSessionId, execution, exec.signal)
 
       const taskInput = input.status === 'running' && previous.pendingRequests?.length
         ? { ...input, status: 'input_required' as const, pendingRequests: previous.pendingRequests }
+        : input.status === 'completed' && reportedArtifacts ? { ...input, artifacts: reportedArtifacts }
         : input
       const transitioned = gateTaskDelivery(
         transitionTask(withModelAttribution(previous, execution.model), taskInput),
@@ -1731,7 +1844,7 @@ export class OrchestratorService extends TypertRemoteService {
       )
       if (fingerprint) {
         const artifacts = [...execution.artifacts?.values() ?? []]
-          .filter(entry => entry.succeeded && transitioned.artifacts?.includes(entry.artifact.path))
+          .filter(entry => entry.succeeded && completedFiles?.has(entry.artifact.canonicalPath))
           .map(entry => entry.artifact)
         const task = {
           ...transitioned,
@@ -1739,6 +1852,7 @@ export class OrchestratorService extends TypertRemoteService {
             ...(artifacts.length && { artifacts }) },
         }
         await this.tasks().put(task.id, task)
+        execution.completedFiles = completedFiles && [...completedFiles.keys()]
         this.workerExecutions.get(childSessionId)?.closeInteractions(execution)
         await this.putPair(settleConversation(conv, task))
         shouldDeliver = task.delivery?.state === 'pending'
@@ -1767,6 +1881,7 @@ export class OrchestratorService extends TypertRemoteService {
     endCause: WorkerTurnEndCause | undefined,
     taskId: string,
     model?: WorkerExecution['model'],
+    pause?: NonNullable<ReturnType<typeof workerPause>> & { progressSteps?: ProgressStep[] },
   ): Promise<void> {
     let shouldDeliver = false
     let outcome: 'manual_stop' | 'revision' | 'failed' | undefined
@@ -1780,8 +1895,15 @@ export class OrchestratorService extends TypertRemoteService {
         if (stored.settlement) await this.repairReportedConversation(conv, stored, stored.settlement.conversationRevision)
         return
       }
+      if (stored.status === 'paused') return
       const previous = withModelAttribution(stored, model)
       const now = timestamp()
+      if (pause) {
+        const task = pauseTask(previous, pause.details, pause.source, now)
+        await this.putPair(pauseConversation(conv, taskId, now),
+          pause.progressSteps ? { ...task, progressSteps: pause.progressSteps } : task)
+        return
+      }
       let task: TaskRecord
       let nextConv: ConversationRecord
       if (endCause === 'manual_stop') {
@@ -2001,7 +2123,7 @@ export class OrchestratorService extends TypertRemoteService {
           continue
         }
         const active = conv.activeTaskId ? this.taskById(conv.activeTaskId) : conv.lastTaskId ? this.taskById(conv.lastTaskId) : undefined
-        if (!conv.activeTaskId && active?.status !== 'input_required') continue
+        if (!conv.activeTaskId && active?.status !== 'input_required' && active?.status !== 'paused') continue
         if (!active) {
           if (conv.activeTaskId) {
             // Repair a dangling reference left by a crash between cross-table writes.
@@ -2016,6 +2138,12 @@ export class OrchestratorService extends TypertRemoteService {
           continue
         }
 
+        if (active.status === 'paused') {
+          if (conv.activeTaskId !== active.id || conv.state !== 'paused') {
+            await this.putPair(pauseConversation(conv, active.id, now))
+          }
+          continue
+        }
         if (active.status === 'input_required') {
           const interrupted = interruptTaskAfterRestart(active, now)
           await this.putPair(settleConversation(conv, interrupted, now), interrupted)

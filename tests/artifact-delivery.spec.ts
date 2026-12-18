@@ -1,11 +1,30 @@
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { expect, it, vi } from 'vitest'
 import { OrchestratorService } from '../src/service.ts'
 import { createConversation, createTask, type ArtifactDelivery, type TaskRecord } from '../src/types.ts'
-import { inspectWorkerArtifact } from '../src/workers/artifact-delivery.ts'
+import { inspectWorkerArtifact, resolveWorkerArtifactFiles } from '../src/workers/artifact-delivery.ts'
 import { interactionFixture } from './helpers/interaction.ts'
+
+it('制品提交按真实文件去重，并拒绝缺失文件、目录和越界链接', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsho-artifact-paths-'))
+  try {
+    const workspace = join(root, 'worker')
+    await mkdir(workspace)
+    const report = join(workspace, 'report.md')
+    const outside = join(root, 'outside.md')
+    await Promise.all([writeFile(report, 'report'), writeFile(outside, 'outside'), mkdir(join(workspace, 'folder'))])
+    await symlink(outside, join(workspace, 'escape.md'))
+    await expect(resolveWorkerArtifactFiles(workspace, ['report.md', './report.md', 'report.md']))
+      .resolves.toEqual(new Map([[await realpath(report), 'report.md']]))
+    await expect(resolveWorkerArtifactFiles(workspace, ['missing.md'])).rejects.toThrow('无法交付制品 missing.md')
+    await expect(resolveWorkerArtifactFiles(workspace, ['folder'])).rejects.toThrow('普通文件')
+    await expect(resolveWorkerArtifactFiles(workspace, ['escape.md'])).rejects.toThrow('工作区内')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 it('按当前任务的通知轮次和制品摘要确认新坐标，拒绝旧回执、其他会话及同路径覆盖', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'dsho-artifact-'))

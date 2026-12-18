@@ -4,13 +4,33 @@ import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ArtifactDelivery } from '../types.ts'
 
-export async function inspectWorkerArtifact(workspace: string, path: string, signal?: AbortSignal) {
-  const root = await realpath(workspace)
+async function resolveWorkerArtifactPath(root: string, path: string): Promise<string> {
   const canonicalPath = await realpath(resolve(root, path))
   const child = relative(root, canonicalPath)
   if (!child || isAbsolute(child) || child === '..' || child.startsWith('..' + sep)) {
     throw new Error('制品必须位于 Worker 工作区内')
   }
+  return canonicalPath
+}
+
+export async function resolveWorkerArtifactFiles(workspace: string, paths: string[]): Promise<Map<string, string>> {
+  const root = await realpath(workspace)
+  const files = await Promise.all(paths.map(async path => {
+    try {
+      const file = await resolveWorkerArtifactPath(root, path)
+      if (!(await stat(file)).isFile()) throw new Error('制品必须为普通文件')
+      return [file, path] as const
+    } catch (error) {
+      throw new Error(`无法交付制品 ${path}：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }))
+  const unique = new Map<string, string>()
+  for (const [file, path] of files) if (!unique.has(file)) unique.set(file, path)
+  return unique
+}
+
+export async function inspectWorkerArtifact(workspace: string, path: string, signal?: AbortSignal) {
+  const canonicalPath = await resolveWorkerArtifactPath(await realpath(workspace), path)
   const file = await open(canonicalPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const before = await file.stat()

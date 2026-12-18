@@ -68,7 +68,8 @@ interface AttentionSidebar {
 }
 
 export function isDispatchedTask(task: Snapshot['tasks'][number]): boolean {
-  return task.startedAt !== undefined || task.status === 'running' || task.status === 'input_required' || task.status === 'completed'
+  return task.startedAt !== undefined || task.status === 'running' || task.status === 'input_required'
+    || task.status === 'paused' || task.status === 'completed'
 }
 
 export function revealTaskBoard(sidebar: AttentionSidebar, sessionId: string): void {
@@ -86,22 +87,23 @@ export function watchTaskBoard(options: {
   onDispatch(): void
 }): () => void {
   const { sessionId, orchestrator, remoteEvents, sidebarRight, onActivation, onDispatch } = options
-  let previous: { dispatched: Set<string>; requests: Set<string> } | undefined
+  let previous: { dispatched: Set<string>; attention: Set<string> } | undefined
   return subscribeBoardSnapshot(orchestrator, remoteEvents, sessionId, result => {
     try {
       if (!result.ok) return
       const tasks = result.value.tasks.filter(isDispatchedTask)
       const dispatched = new Set(tasks.map(task => task.id))
-      const requests = new Set(tasks.flatMap(task =>
-        task.pendingRequests?.map(request => JSON.stringify([task.id, request.requestId])) ?? []))
+      const attention = new Set(tasks.flatMap(task => task.status === 'paused'
+        ? [JSON.stringify([task.id, 'paused', task.pause?.pausedAt ?? task.updatedAt])]
+        : task.pendingRequests?.map(request => JSON.stringify([task.id, request.requestId])) ?? []))
       const baseline = previous
-      previous = { dispatched, requests }
+      previous = { dispatched, attention }
       const activated = dispatched.size > 0
       if (!baseline || activated !== (baseline.dispatched.size > 0)) onActivation(activated)
       if (!baseline || sidebarRight.mounted.getSnapshot() !== sessionId) return
 
       if ([...dispatched].some(id => !baseline.dispatched.has(id))) return onDispatch()
-      if (![...requests].some(key => !baseline.requests.has(key))) return
+      if (![...attention].some(key => !baseline.attention.has(key))) return
 
       let boardVisible = false
       try {

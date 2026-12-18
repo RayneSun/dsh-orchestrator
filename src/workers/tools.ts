@@ -27,7 +27,7 @@ const reports = [
     status: 'completed',
     parameters: TASK_COMPLETED_TOOL_PARAMETERS,
     description: '提交当前任务的成功结果并结束本轮。',
-    guidance: '目标达成后，`result` 写用户关心的结论。关键文件放在 `artifacts`，使用子工作区相对路径。正文省略执行过程、文件路径和卡片已展示的明细。',
+    guidance: '目标达成后，`result` 写用户关心的结论。关键文件放在 `artifacts`，使用子工作区相对路径，提交后会自动显示为文件卡。正文省略执行过程、文件路径和卡片已展示的明细。',
   },
   {
     name: 'task_failed',
@@ -66,9 +66,11 @@ function renderWorkerGuidance(getTool: (name: string) => ToolDefinition | undefi
   const sections = ['# 任务上报', intro]
   if (available.length) {
     const lines = available.map(({ name, status, guidance }) => {
+      const delivery = status === 'completed' && getTool('present')
+        ? '通过 `task_completed` 交付制品时，不要再调用 `present`。' : ''
       const display = status === 'completed' && canCreateUi
         ? '需要交付展示卡时，填入 `create_ui` 返回的 `uiRef`。' : ''
-      return `- \`${name}\`。${guidance}${display}`
+      return `- \`${name}\`。${guidance}${delivery}${display}`
     })
     sections.push(`## 进度和结果\n\n${lines.join('\n')}`)
   }

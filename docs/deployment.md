@@ -4,13 +4,13 @@
 
 ## 3080 已部署归档
 
-2026-12-18 回读 Web profile 安装记录和归档 SHA-256。Orchestrator 的包内版本为 `0.4.3`，3080 使用带白日梦更新的候选构建。正式渠道的 `0.4.3` 可按发行页归档指纹识别。
+2026-12-18 回读 Web profile 安装记录和归档 SHA-256。3080 使用包内版本为 `0.4.3` 的候选构建，已含原生文件卡和任务暂停。正式版 `0.4.4` 的安装归档见 GitHub Release 和 Verdaccio。
 
 | 插件 | 归档 | SHA-256 |
 |---|---|---|
-| Interaction Core `0.3.1+actions.3080.20261218` | `/workspace/dsh-ppt-workflow/dist/deploy/3080.actions.4AZSx7/cmjt-dsh-interaction-core-0.3.1+actions.3080.20261218.tgz` | `9e34b7b0f71b9495689495ff9be2f440a6016f7564c455eeebccb16b92c24dc2` |
-| Orchestrator `0.4.3`（白日梦候选构建） | `/workspace/dsh-orchestrator/dist/cmjt-dsh-orchestrator-0.4.3-daydream-lead-9aebac9cb8f3.tgz` | `9aebac9cb8f3a7ae95f8331d31da45f6747586f4007e2ad2c02a7dad9fc66bfd` |
-| PPT Workflow `1.3.1+outline.3080.20261218.2` | `/workspace/dsh-ppt-workflow/dist/deploy/3080.unlock.2dPlfS/cmjt-dsh-ppt-workflow-1.3.1+outline.3080.20261218.2.tgz` | `53fa305d77ee916d7dbde639789892cf1dbc0e213f37e085cf2f187f883bfeff` |
+| Interaction Core `0.3.2` | `/workspace/dsh-interaction-core/dist/cmjt-dsh-interaction-core-0.3.2.tgz` | `81f97c3a13f693be07a12a7b284ad9637434275fb7f3f24167301ff750f9379a` |
+| Orchestrator `0.4.3`（当前工作区构建） | `/workspace/dsh-orchestrator/dist/cmjt-dsh-orchestrator-0.4.3-3080-26fdfaea0387.tgz` | `26fdfaea0387b55f9fa912f724450d70a2b32e041c7af6fb98c40e9660fb8f01` |
+| PPT Workflow `1.3.1+feedback.3080.20261218085357` | `/workspace/dsh-ppt-workflow/dist/deploy/3080.outline-feedback.OBqesX/cmjt-dsh-ppt-workflow-1.3.1+feedback.3080.20261218085357.tgz` | `70a945373887de102791696811b9955f84922e0c9d4979fdd910ff8f8be0bbb8` |
 
 Orchestrator 要求在同一 profile 安装并启用 `@cmjt/dsh-interaction-core@^0.3.0`。
 
@@ -26,7 +26,7 @@ container exec dsh-orchestrator-dev /opt/dsh-0.3.0-rc.3/bin/dsh plugin --profile
   --config.registry=http://36.138.53.195:4873/ \
   --store-dir /root/.dsh/.pnpm-store
 container exec dsh-orchestrator-dev /opt/dsh-0.3.0-rc.3/bin/dsh plugin --profile web add \
-  /workspace/dsh-orchestrator/dist/cmjt-dsh-orchestrator-0.4.3-daydream-lead-9aebac9cb8f3.tgz \
+  /workspace/dsh-orchestrator/dist/cmjt-dsh-orchestrator-0.4.3-3080-26fdfaea0387.tgz \
   --registry http://36.138.53.195:4873/ \
   --store-dir /root/.dsh/.pnpm-store
 ./scripts/start-dsh-web-container.sh --restart
@@ -49,6 +49,9 @@ Orchestrator `0.4.3-alpha.1` 在隔离 RC3 Web 验证了主控和通用执行的
 
 ## 回滚
 
+启用任务暂停后，旧版 Orchestrator 无法读取带 `paused` 状态和暂停字段的记录。回滚时应恢复对应版本的数据备份。
+
+- 当前工作区构建的切换前快照位于 `/root/.dsh/.dsho-notice-rollback.NMTeOT`，内含 `web` profile、`sessions` 和 `storages`。此前的快照保留在 `/root/.dsh/.dsho-current-rollback.Nj0gb7` 和 `/root/.dsh/.dsho-current-rollback.rCfT8a`。
 - 如果弹出 `Unknown agent preset: may-orchestrator-lead`，先查 `/root/.dsh/logs/web.log` 中的 `may-dsh-orchestrator` 宿主加载诊断。若 `AgentToolRegistry` 导入失败，检查 Web profile 的 `node_modules/@deepseek-ai` 是否仍有链接指向旧 CLI 的 `/opt/dsh-0.2.2-rc.1`。把这些旧链接移入私有备份目录后重启，让插件使用当前宿主依赖。
 - 从白日梦候选构建回退到前一版 Hippocampus 候选构建，使用 `/root/.dsh/.dsho-daydream-lead-rollback.biPsmW` 中的 `web` 和同批备份的 `schedule.json`。进一步回到旧记忆布局时，核对 `/root/.dsh/.dsho-hippocampus-rollback.gRqd3t` 中的 `web`、`schedule.json` 和最新记忆文件。
 - 从 Orchestrator `0.4.3-alpha.2` 回退到 `0.4.3-alpha.1`，使用 `/root/.dsh/.dsho-043a1-rollback.ZGiCHv` 中的 `web` profile。

@@ -85,8 +85,10 @@ export function deliveryNotice(
     const scheduleNotice = pendingSchedules.length > 0
       ? `\n\n用户待办/日程（需要用户本人推进，请用自然语言转述，不要暴露 id）：\n${pendingSchedules.map(schedule => `- [${schedule.id}] ${schedule.title}${schedule.priority !== 'P3' ? `（${schedule.priority}）` : ''}${scheduleTimeLabel(schedule) ? `（${scheduleTimeLabel(schedule)}）` : ''}${schedule.remark ? `：${schedule.remark}` : ''}`).join('\n')}\n用户让你代办某条待办/日程时，复用上面的 conversationId 派发，prompt 保留用户要求并带上对应待办/日程 id。办完后将该事项标记为完成。`
       : ''
-    const cardFence = task.uiRef ? `\n\n\u0060\u0060\u0060dsh-ui\n${task.uiRef}\n\u0060\u0060\u0060` : ''
-    return `${base}\n\nWorker 结果（权威事实依据）：\n${result}${artifacts}${scheduleNotice}${cardFence}\n\n请按你的输出规范回复：紧扣用户原始需求，只说结果，不补充执行过程；dsh-ui 围栏原封不动；制品先通过 present 交付，不重复正文、卡片和制品中的信息。`
+    const cardNotice = task.uiRef
+      ? `\n\n最终回复必须逐字包含下面完整的 dsh-ui 围栏。卡片已回答用户问题时，直接输出围栏即可。\n\n\u0060\u0060\u0060dsh-ui\n${task.uiRef}\n\u0060\u0060\u0060`
+      : ''
+    return `${base}\n\nWorker 结果（权威事实依据）：\n${result}${artifacts}${scheduleNotice}\n\n请按你的输出规范回复：紧扣用户原始需求，只说结果，不补充执行过程。${cardNotice}`
   }
   if (task.status === 'interrupted') {
     return `${base}

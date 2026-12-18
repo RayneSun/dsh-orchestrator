@@ -1,4 +1,4 @@
-# dsh-orchestrator 任务看板数据接口（v0.4.3）
+# dsh-orchestrator 任务看板数据接口（v0.4.4）
 
 > 面向下游（移动端 App）开发者。本文档描述 DSH Orchestrator 插件在 DSH Web（默认 `http://127.0.0.1:3080`）中暴露的任务看板数据结构、状态定义、同步机制与展示建议。
 
@@ -60,7 +60,7 @@
 | outline.summary | string | Host 用 `'｜'` 拼接最近的派发主题，最多保留 5 个，供 API 回溯 |
 | activeTaskId | string \| null | 当前进行中的任务 ID |
 | lastTaskId | string \| null | 最近一次任务 ID |
-| state | ConversationState | `provisioning / running / idle / input_required / failed`。活动任务有 Core 待答时保留 `activeTaskId` 并进入 `input_required`，最后一项待答结束后回 `running`。正常结算后回 `idle` |
+| state | ConversationState | `provisioning / running / idle / input_required / paused / failed`。待答和暂停均保留 `activeTaskId`。正常结算后回 `idle` |
 | revision | number | 乐观锁版本号，任意字段变化时 +1 |
 | hasActiveSchedule | boolean | 仅 snapshot 投影字段（不落库）：任一原生活动 schedule 为 true，否则明确为 false；App 可据此渲染 ⏰ |
 | createdAt / updatedAt | string(ISO 8601) | 创建/更新时间 |
@@ -87,9 +87,12 @@ Task 是子会话内的一条工作记录（一次 dispatch 或改单）。
 | header | string? | 极简状态标题（新上报输入限制 ≤8 字；存储读取不限制旧值长度；折叠态/手机端主展示） |
 | progressNote | string? | 一句话进展汇报（拟人风格，实时刷新） |
 | pendingRequests | `{ requestId: string, title: string }[]?` | 当前任务关联的 Core 待答摘要，以 Worker 会话为读取范围 |
+| pause | `{ reason: string, instruction: string, pausedAt: string }?` | 暂停文案和时间。打开所属 Conversation 的 childSessionId |
+| pausedMs | number? | 已结束的暂停累计毫秒数，缺省为 0 |
+| lastResumedAt | string(ISO 8601)? | 最近一次续接时间 |
 | questions / answers | array? | 旧任务的只读问题与答案留痕 |
 | result | string? | `completed` 时必填：只阐述用户需求的最终结果，不写怎么做，不含过程性内容或文件路径，不重复 card/制品内容 |
-| artifacts | string[]? | completed 关键制品文件（子工作区相对路径），由 Lead 通过 present 交付 |
+| artifacts | string[]? | completed 关键制品文件（子工作区相对路径），在子会话显示为原生文件卡，并随结果通知交给 Lead |
 | uiRef | string? | Core 展示引用。仅在授权后可在目标 Lead 会话读取 |
 | card | Record<string, unknown>? | 旧任务的只读展示卡片 JSON |
 | requestedModel | string? | 本轮最后一次推理实际传入的模型 ID，由 Host 从 DSH `assistant/message` 自动采集 |
@@ -164,13 +167,14 @@ Worker 需要交付卡片时填写 `task_completed.uiRef`。若把完整的 `dsh
 
 ## 6. TaskStatus 与 Worker 上报协议
 
-**TaskStatus（存储/看板）**：`queued / running / input_required / completed / failed / interrupted`
+**TaskStatus（存储/看板）**：`queued / running / input_required / paused / completed / failed / interrupted`
 
 | 状态 | 含义 | 关键字段 |
 |---|---|---|
 | queued | 已入队，Worker 轮次未开始 | — |
 | running | 执行中 | header / progressNote / progressSteps |
 | input_required | 待用户操作。子会话显示内嵌问答，看板提供同一请求的弹框入口 | pendingRequests |
+| paused | 当前轮次结束，等待用户在原子会话发送新消息。Conversation 同步为 paused，保留 activeTaskId | pause |
 | completed | 完成 | result 必填 |
 | failed | 失败（含系统阻碍） | error 必填；系统阻碍加 reasonCode |
 | interrupted | 改单接管、用户手动停止或重启恢复 | cancelledReason |
@@ -188,7 +192,15 @@ task_todo           { create?: ScheduleNew[], update?: ScheduleUpdate[] }   日�
 - Core 请求处于待答时，Host 投影 `input_required`。
 - Task 终态落盘时关闭该代次的 Core 交互，避免 RC1 同一工具批次的后续调用留下待答。领域提交成功后结束本轮，同一轮次的同一终态报告可幂等重试。
 - `task_todo` 由 Worker 配置启用，返回最新 `todos`，无任务状态迁移。其提示词说明用户待办、内部步骤和会话原生日程的各自用途。
-- `reasonCode`：`permission_denied / configuration / dependency / network / resource / runtime`。
+- `reasonCode` 取值为 `permission_denied / configuration / dependency / network / resource / runtime`。
+
+### 暂停与续接
+
+受管业务工具先保存现场，通过当前问题的 `run.push` 发送 `orchestrator.task.paused@1`，负载为 `{ requestId, reason, instruction }`，幂等键建议使用 `pause:${requestId}`。三个字段都是非空字符串，最大长度分别为 200、120 和 500。收到 accepted 或 duplicate 后完成原问题的成功回执，再通知 DSH 结束本轮。受管运行可用 `orchestrator.taskPauseProtocolVersion === 1` 检测支持。Host 核对同一根工具调用的成功回执、`concludesTurn` 和正常轮次结束后提交暂停。
+
+发送到原子会话的首条合格真人消息进入新轮次时恢复同一 Task。Host 在工具清单捕获前装配本轮任务工具和提示词，入轮后持久化并广播 `commands/change`。打开历史、保存草稿、暂停前已在队列中的输入和单独触发的原生日程均保持暂停。合格真人消息和日程同批进入时仍可续接。重启保留已经落库的暂停任务。
+
+[从产品源码构建暂停与续接演示](demo/README.md)
 
 ## 7. 状态映射与展示
 
@@ -202,7 +214,7 @@ task_todo           { create?: ScheduleNew[], update?: ScheduleUpdate[] }   日�
 
 会话头徽标跟随最新任务；静默显示 🚫；Conversation 与 Task 各自的 `hasActiveSchedule` 显示 ⏰。Conversation 只要仍有原生活动 schedule 就显示（兼容未关联的旧数据），Task 只显示自己的活动关联。
 
-**消费方聚合规则**：非 idle 会话（`provisioning / running / input_required / failed`）以 `Conversation.state` 为准，只有 `idle` 才回查 `lastTaskId.status`。待决策事项（`input_required`）因此必须同时体现在 `Conversation.state` 上。
+**消费方聚合规则**：非 idle 会话以 `Conversation.state` 为准，idle 会话回查最近任务状态。待答和暂停同步体现在会话与活动任务上。
 
 ## 8. ProgressStep（多步骤进度）
 
@@ -231,7 +243,7 @@ App 渲染建议：列表 + 勾（completed）/ 转（in_progress）/ 空（pend
 **看板页（会话页）**：
 
 1. **会话卡片**：chevron + 属性图标（🚫/⏰）+ title + 最新任务状态徽标 + 打开子会话按钮。
-2. **折叠态**：保留问题卡与日程框；可保留“最新任务 · 创建时间 · 耗时”一行。任务体/工作区收起。
+2. **折叠态**：保留问题卡、暂停提示、历史会话处理入口与日程框。暂停期间以暂停时间截止并扣除累计等待时间。
 3. **问题入口**：位于日程框上方，warn 色入口卡；点击后打开与会话内相同的弹窗。弹窗支持单选、多选、custom 输入，选项预览图片可直接点选；作答后入口消失。
 4. **日程框**：位于工作区行上方；折叠/展开恒显；框头 `日程 · N 项待处理`（0 项为“全部完成”）；done/cancelled 灰显划线；优先级胶囊 P0/P1/P2/P3，颜色红/橙/黄/绿；时间窗/提醒渲染为胶囊。
 5. **任务框**：圈住多轮；默认折叠只显示最新一轮，框头 `N 轮 · 显示最新`，可展开全部。
@@ -254,6 +266,8 @@ App 渲染建议：列表 + 勾（completed）/ 转（in_progress）/ 空（pend
 `Schedule.remindAt` 是供 App 通知使用的提醒时间元数据；本插件仅校验、持久化与展示，不会据此启动到点消息。需要 Agent 到点执行并回报时，使用 DSH 原生定时任务；它与用户日程是不同机制。
 
 ## 受管制品的交付动作
+
+Worker 通过 `task_completed.artifacts` 提交工作区内的文件，成功结算后由 DSH 在子会话显示原生文件卡。同一份制品无需再调用 `present`。独立会话和直接执行的原生定时轮次仍可使用 `present`。
 
 专用 Worker 的制品工具可在有效的受管调用中使用 `ctx.orchestrator.registerWorkerArtifactDelivery(exec, { path, deliveryId })`。`path` 使用 Worker 工作区相对路径，`deliveryId` 使用 Core 中同一动作的 ID。登记回执含任务 ID、派发代次、源会话、调用和根调用 ID，以及真实路径和 SHA-256。工具成功且制品出现在 `task_completed.artifacts` 后，登记随任务结算持久化。
 

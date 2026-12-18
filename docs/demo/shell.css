@@ -1,0 +1,33 @@
+/* The demo shell supplies the space normally provided by DSH Web. Feature CSS is imported from production. */
+:root{color-scheme:light}
+body{margin:0;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}
+.demo-page{max-width:1200px;margin:auto;padding:24px}
+.demo-header,.demo-session-header,.demo-actions,.demo-controls{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.demo-header{margin-bottom:16px}
+.demo-header h1,.demo-session-header h2,.demo-panel>h2{margin:0;font-size:16px;font-weight:650}
+.demo-header small,.demo-actions small,.demo-input>span{font-size:12px;color:var(--dsw-alias-label-secondary)}
+.demo-controls{justify-content:flex-end;flex-wrap:wrap}
+.demo-page a{color:var(--dsw-alias-brand-primary);font-size:13px}
+.demo-controls button,.demo-primary{padding:6px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:inherit;font:inherit;cursor:pointer}
+.demo-primary{background:var(--dsw-alias-brand-primary);color:#fff}
+.demo-workspace{border:1px solid var(--dsw-alias-border-l4);border-radius:14px;overflow:hidden;background:var(--dsw-alias-bg-base)}
+.demo-session-header{padding:15px 20px;border-bottom:1px solid var(--dsw-alias-border-l4)}
+.demo-stage{display:grid;grid-template-columns:minmax(0,1fr) clamp(330px,36%,430px);min-height:640px}
+.demo-thread{min-width:0;padding:24px;display:flex;flex-direction:column;align-items:flex-start;gap:14px}
+.demo-thread>p{margin:0}
+.demo-message{align-self:flex-end;max-width:88%;padding:10px 14px;border-radius:13px;background:var(--dsw-alias-bg-layer-3);overflow-wrap:anywhere}
+.demo-panel{min-width:0;border-left:1px solid var(--dsw-alias-border-l4)}
+.demo-board{height:640px}
+.demo-panel.dsh-ppt-outline-pane{padding:14px;min-height:0}
+.demo-composer{width:100%;padding:12px;margin-top:auto;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-2)}
+.demo-input{display:grid;gap:4px;margin:8px 0}
+.demo-input textarea{padding:6px 8px;resize:vertical;border-radius:6px;border:1px solid var(--dsw-alias-border-l2);font:inherit;color:inherit;background:var(--dsw-alias-bg-base)}
+.demo-actions{justify-content:space-between}
+@media(max-width:720px){
+  .demo-page{padding:12px}
+  .demo-stage{display:flex;flex-direction:column;min-height:0}
+  .demo-panel{border-left:0;border-top:1px solid var(--dsw-alias-border-l4)}
+  .demo-board{height:auto;min-height:420px;order:-1}
+  .demo-thread{padding:14px}
+  .demo-panel.dsh-ppt-outline-pane{order:-1;min-height:280px}
+}

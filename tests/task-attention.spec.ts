@@ -151,6 +151,21 @@ describe('任务看板提醒', () => {
     expect(harness.disposeEvent).toHaveBeenCalledOnce()
   })
 
+  it('新暂停提醒一次，续接使用原卡片且不触发再次派发', async () => {
+    const harness = createHarness({ initial: [task('running')] })
+    const paused = { ...task('paused'), pause: { reason: '等待处理', instruction: '去原会话', pausedAt: '2026-12-18T06:32:00Z' } }
+    try {
+      harness.snapshot.mockResolvedValueOnce(ok([paused])).mockResolvedValueOnce(ok([paused]))
+        .mockResolvedValueOnce(ok([task('running')]))
+      await flush()
+      await harness.emit()
+      await harness.emit()
+      await harness.emit()
+      expect(harness.sidebarRight.openTab).toHaveBeenCalledOnce()
+      expect(harness.onDispatch).not.toHaveBeenCalled()
+    } finally { harness.stop() }
+  })
+
   it('看板已经展开且位于当前页时只保留高亮，不重新聚焦', async () => {
     const harness = createHarness({ expanded: true, initial: [task('running')] })
     harness.snapshot

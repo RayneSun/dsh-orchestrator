@@ -40,9 +40,10 @@ export function shortTime(value?: string): string {
 export function durationText(task: TaskRecord, nowMs: number): string {
   const start = Date.parse(task.startedAt ?? task.createdAt)
   if (Number.isNaN(start)) return ''
-  const end = task.endedAt ? Date.parse(task.endedAt) : nowMs
+  const stoppedAt = task.pause?.pausedAt ?? task.endedAt
+  const end = stoppedAt ? Date.parse(stoppedAt) : nowMs
   if (Number.isNaN(end) || end < start) return ''
-  const seconds = Math.floor((end - start) / 1000)
+  const seconds = Math.floor(Math.max(0, end - start - (task.pausedMs ?? 0)) / 1000)
   const minutes = Math.floor(seconds / 60)
   const rest = seconds % 60
   if (minutes > 0) return `耗时 ${minutes}m${String(rest).padStart(2, '0')}s`
@@ -64,7 +65,7 @@ export function ModelCredit({ task }: { task: TaskRecord }): React.ReactElement 
 
 function TaskFoot({ task, duration, live = false }: { task: TaskRecord, duration: string, live?: boolean }): React.ReactElement {
   return <div className="dsho-taskFoot">
-    <span>创建 {shortTime(task.createdAt)}</span>
+    <span>{task.pause ? `${shortTime(task.pause.pausedAt)} 暂停` : `创建 ${shortTime(task.createdAt)}`}</span>
     {duration && <span className={`dsho-dur${live ? ' dsho-dur-live' : ''}`}>{duration}</span>}
     <ModelCredit task={task} />
   </div>
@@ -72,7 +73,7 @@ function TaskFoot({ task, duration, live = false }: { task: TaskRecord, duration
 
 export const taskStatusLabels: Record<string, string> = {
   queued: '排队中', running: '进行中', input_required: '待你操作', completed: '已完成',
-  failed: '失败', interrupted: '已中断',
+  paused: '任务暂停', failed: '失败', interrupted: '已中断',
 }
 
 const blockReasonLabels: Record<string, string> = {

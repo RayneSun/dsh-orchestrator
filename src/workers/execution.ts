@@ -2,18 +2,25 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDispatchExecution, ToolExecution } from '@deepseek-ai/dsh-tools'
 import { parseScheduledTurn, type ScheduledTurnContext } from '../native-schedules.ts'
-import type { ArtifactDelivery } from '../types.ts'
+import type { ArtifactDelivery, ProgressStep } from '../types.ts'
 import type { ModelAttribution } from '../model-info.ts'
 
 type Origin = { taskId: string; schedule?: never } | { taskId?: never; schedule: ScheduledTurnContext }
+type ResumeSource = { eventId: string; queuedMessageIds: readonly string[] }
 
 export interface WorkerExecution {
   readonly id: string
   readonly turn: number
   readonly messageId: string
   readonly origin: Origin
+  readonly resumeFrom?: string
+  resumeCommit?: Promise<void>
+  concludingCalls?: Map<string, string[]>
+  progressSteps?: ProgressStep[]
   readonly rootCalls: Set<string>
   readonly artifacts?: Map<string, { artifact: ArtifactDelivery; succeeded: boolean }>
+  readonly presentedFiles?: Set<string>
+  completedFiles?: string[]
   readonly controller: AbortController
   entered: boolean
   revoked: boolean
@@ -32,6 +39,7 @@ export function discardRecoveredDispatches(inbox: Agent['inbox']): void {
 
 /** Live RC1 lineage, scoped to one Worker Agent. Durable Task records are owned by the service. */
 export class WorkerExecutions {
+  endingPause?: { taskId: string; source: ResumeSource; commit: Promise<void> }
   private readonly queued = new Map<UserMessage['id'], string>()
   private readonly stepCalls = new Set<string>()
   private readonly calls = new Map<symbol, WorkerExecution>()
@@ -70,25 +78,41 @@ export class WorkerExecutions {
     this.openTurn = this.lastTurn = turn
   }
 
-  claim(message: UserMessage, turn: number, receivedAt: string): void {
-    const taskId = this.discard(message.id)
-    if (turn !== this.openTurn || this.execution) return
+  claim(message: UserMessage, turn: number, receivedAt: string, resume?: { taskId: string; source: ResumeSource }): void {
+    const dispatchedTaskId = this.discard(message.id)
+    if (turn !== this.openTurn) return
+    const continuation = message.source.kind === 'user' && resume && !resume.source.queuedMessageIds.includes(message.id)
+      ? resume : undefined
+    const current = this.execution
+    // RC3 can claim a scheduled message before the user's turn in the same batch.
+    if (current && !(continuation && current.origin.schedule && !current.entered)) return
+    const taskId = message.source.kind === 'orchestrator' ? dispatchedTaskId : continuation?.taskId
     let origin: Origin
-    if (taskId && message.source.kind === 'orchestrator') origin = { taskId }
+    if (taskId) origin = { taskId }
     else if ((message.source.kind as string) === 'schedule') {
       origin = { schedule: parseScheduledTurn(message, receivedAt) ?? { scheduleIds: [], receivedAt } }
     } else return
+    current?.controller.abort()
     this.execution = {
       id: crypto.randomUUID(), turn, messageId: message.id, origin, rootCalls: new Set(), controller: new AbortController(),
-      ...(taskId && { artifacts: new Map() }),
+      ...(continuation && { resumeFrom: continuation.source.eventId }),
+      ...(taskId && { artifacts: new Map(), presentedFiles: new Set<string>() }),
       entered: false, revoked: false, interactionsClosed: false,
     }
     this.managedTools?.(Boolean(taskId))
   }
 
-  enter(messageId: string): void {
+  continuation(turn: number): WorkerExecution | undefined {
+    const execution = this.execution
+    return execution?.turn === turn && execution.resumeFrom ? execution : undefined
+  }
+
+  enter(messageId: string): WorkerExecution | undefined {
     const execution = this.active()
-    if (execution?.messageId === messageId) execution.entered = true
+    if (execution?.messageId === messageId && !execution.entered) {
+      execution.entered = true
+      return execution
+    }
   }
 
   active(): WorkerExecution | undefined {

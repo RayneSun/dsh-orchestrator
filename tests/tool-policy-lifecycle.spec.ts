@@ -15,16 +15,135 @@ import * as searchTools from '@deepseek-ai/dsh-tool-fs-search'
 import * as webTools from '@deepseek-ai/dsh-tool-web'
 import * as presentTools from '@deepseek-ai/dsh-tool-present'
 import { leadCapabilities } from '../src/capabilities.ts'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { StreamChunk, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { AgentToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { installSkillHistoryPolicy } from '../src/workers/common-policy.ts'
 import type { ModuleDocument } from '../src/workers/modules.ts'
+import { activateConversation } from '../src/state-machine.ts'
+import { createConversation, createTask, type TaskRecord } from '../src/types.ts'
+import { taskPausedEvent } from '../src/interaction.ts'
 
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await dispose() })
+
+it('子会话刚结束即收到真人消息时，在首轮捕获前恢复四个工具并结算原任务', async () => {
+  const f = await agentSurface()
+  cleanup.push(f.dispose)
+  const { core, requests, updates } = interactionFixture()
+  const worker = f.agent
+  const childId = worker.session.id
+  Object.assign(worker.session.header, { agentPreset: WORKER_PRESET })
+  const conv = activateConversation(createConversation({
+    id: 'conv', childSessionId: childId, parentSessionId: 'main', title: '季度汇报', workspaceDir: '/tmp/project',
+  }), 'task')
+  const task: TaskRecord = { ...createTask({
+    id: 'task', parentSessionId: 'main', conversationId: conv.id, predecessorTaskId: null, prompt: '制作汇报', subject: '汇报',
+  }), status: 'running' }
+  const tasks = new Map([[task.id, task]])
+  const conversations = new Map([[conv.id, conv]])
+  const pauseWrite = Promise.withResolvers<void>()
+  const service = Object.assign(Object.create(OrchestratorService.prototype), {
+    chain: Promise.resolve(), ready: Promise.resolve(), installed: new Map(), workerCatalog: new WorkerCatalog(),
+    configRefs: { capabilityModules: { get: () => [{ enabled: ['worker'], yaml: `
+schemaVersion: 1
+name: test-handoff
+targets:
+  worker:
+    tools: [handoff]
+` }] } },
+    workerExecutions: new Map(), pendingTodoSteps: new Map(), todoTimers: new Map(), activeScheduleIds: new Map(),
+    conversations: () => ({ get: conversations.get.bind(conversations), entries: conversations.entries.bind(conversations),
+      put: async (id: string, value: typeof conv) => { conversations.set(id, value) } }),
+    tasks: () => ({ get: tasks.get.bind(tasks), entries: tasks.entries.bind(tasks), put: async (id: string, value: TaskRecord) => {
+      if (value.status === 'paused') await pauseWrite.promise
+      tasks.set(id, value)
+    } }),
+    schedules: () => new Map(), queueScheduleMarkSync: vi.fn(), emitChanged: vi.fn(), deliverPendingTask: vi.fn(),
+    hostCtx: {
+      agentPresets: { composedPreset: () => WORKER_PRESET, resolve: async (id: string) => ({ id }) },
+      get: (name: string) => name === 'dshMasterInteraction' ? core : f.ctx.get(name),
+      on: f.ctx.on.bind(f.ctx), logger: { warn: vi.fn() },
+    },
+  })
+  await service.configureWorker(worker)
+  const tracker = service.workerExecutions.get(childId)
+  const signal = new AbortController().signal
+  const scope = agentEvents(f.ctx, worker)
+  const event = (type: string, data: object) => service.onWorkerSessionEvent(childId, { type, data })
+  Object.assign(worker.session, { append(type: string, data: object) { event(type, data); return { seq: 1 } } })
+  const submit = createUserMessage({
+    source: { kind: 'orchestrator', form: 'notice', summary: '派发' }, content: [{ type: 'text', text: '制作汇报' }],
+  })
+  tracker.enqueue(submit.id, task.id)
+  event('turn/start', { turn: 1 })
+  scope.emit('agent/inbox/claimed', { message: submit, turn: 1 })
+  event('user/message', submit)
+  const dispatchExecution = tracker.active()
+  const handoff = defineTool({
+    name: 'handoff', description: '保存草稿并交接', parameters: {},
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    execute: async (_args, exec) => {
+      const origin = { sessionId: childId, callId: exec.callId, rootCallId: exec.rootCallId }
+      requests.push({ ...origin, status: 'resolved', requestId: 'request', card: { title: '确认大纲' }, result: { status: 'succeeded' } })
+      updates.push({ ...origin, eventId: 'handoff:1', update: { status: taskPausedEvent, version: 1,
+        payload: { requestId: 'request', reason: '等待调整大纲', instruction: '打开原会话并发送。' } } })
+      exec.concludeTurn()
+      return '草稿已保存'
+    },
+  })
+  const registry = new AgentToolRegistry()
+  registry.register(handoff)
+  registry.set(worker, [handoff.name])
+  const disposeHandoff = worker.ctx.tools.include(registry)
+  cleanup.push(async () => { disposeHandoff() })
+  const runTool = (toolStep: ToolStep, turn: number, name: string, args = '{}') => f.ctx.tools.execute({
+    agent: worker, signal, toolStep, log: { turn, step: 1 },
+    calls: [{ type: 'tool-call', id: `call-${turn}-${name}` as ToolCallId, name, arguments: args }],
+  })
+  const oldTools = ToolStep.capture(f.ctx.tools, worker)
+  expect((await runTool(oldTools, 1, handoff.name)).concluded).toBe(true)
+  event('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  expect(f.names().filter(name => name.startsWith('task_'))).toEqual([])
+
+  const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] })
+  const reminder = createUserMessage({
+    source: { kind: 'schedule' } as unknown as Parameters<typeof createUserMessage>[0]['source'],
+    content: [{ type: 'text', text: '提醒' }],
+  })
+  event('turn/start', { turn: 2 })
+  scope.emit('agent/inbox/claimed', { message: reminder, turn: 2 })
+  scope.emit('agent/inbox/claimed', { message: user, turn: 2 })
+  const toolStep = ToolStep.capture(f.ctx.tools, worker)
+  const assembly = await f.ctx.systemPrompt.assemble({ scope: worker, toolStep })
+  expect(assembly.tools.map(tool => tool.name).filter(name => name.startsWith('task_')).sort())
+    .toEqual(['task_completed', 'task_failed', 'task_running', 'task_todo'])
+  expect(renderPrompt(assembly)).toContain('# 任务上报')
+  expect(tracker.active().id).not.toBe(dispatchExecution.id)
+  const preStep = scope.waterfall('agent/pre-step', {
+    turn: 2, step: 1, messages: [reminder, user], signal, modelSelection: { provider: 'test', model: 'test' },
+  }, async () => ({ kind: 'enter' as const, messages: [reminder, user] }))
+  pauseWrite.resolve()
+  await expect(preStep).resolves.toMatchObject({ kind: 'enter' })
+  expect(conversations.get(conv.id)).toMatchObject({ state: 'paused', activeTaskId: task.id })
+  expect(service.snapshotFor('main').tasks[0]).not.toHaveProperty('pauseSource')
+  expect(service.deliverPendingTask).not.toHaveBeenCalled()
+
+  event('user/message', reminder)
+  event('user/message', user)
+  await tracker.active().resumeCommit
+  expect(tasks.get(task.id)).toMatchObject({ status: 'running', lastResumedAt: expect.any(String) })
+  expect(conversations.get(conv.id)).toMatchObject({ state: 'running', activeTaskId: task.id })
+  expect(service.managedWorkerWorkspace(worker)).toBe('/tmp/project')
+  expect(service.emitChanged).toHaveBeenCalledTimes(2)
+  expect((await runTool(oldTools, 2, 'task_running')).results[0].result.isError).toBe(true)
+  expect((await runTool(toolStep, 2, 'task_completed', '{"result":"交付完成"}')).concluded).toBe(true)
+  expect(tasks.get(task.id)).toMatchObject({ status: 'completed', result: '交付完成' })
+  expect(service.deliverPendingTask).toHaveBeenCalledOnce()
+})
 
 async function fixture() {
   const surface = await agentSurface()
@@ -423,7 +542,7 @@ targets:
     if (scope !== f.agent || toolStep?.declarations.find(tool => tool.name === 'create_ui') !== core.createUi) return assembly
     return { ...assembly, contexts: [...assembly.contexts, { name: 'interaction:genui', text: '# 生成式 UI\n内置说明' }] }
   })
-  for (const name of ['bash', 'read', 'write', 'skill', 'todo_write', 'schedule_create', 'subagent', 'ask_user_question', 'orchestrator_dispatch', 'render_ui', 'request_user_input']) f.register(name)
+  for (const name of ['bash', 'read', 'write', 'skill', 'todo_write', 'schedule_create', 'subagent', 'ask_user_question', 'orchestrator_dispatch', 'render_ui', 'request_user_input', 'present']) f.register(name)
   const set = vi.fn(), select = vi.fn(), recompose = vi.fn()
   let binding = { type: 'common', preset: WORKER_PRESET }
   let composed = WORKER_PRESET
@@ -476,7 +595,7 @@ targets:
   }
   const idleTools = await resolveTools()
   expect(idleTools.declarations.map(tool => tool.name).sort())
-    .toEqual(['bash', 'create_ui', 'read', 'request_user_input', 'schedule_create', 'skill', 'subagent', 'todo_write', 'write'])
+    .toEqual(['bash', 'create_ui', 'present', 'read', 'request_user_input', 'schedule_create', 'skill', 'subagent', 'todo_write', 'write'])
   expect(await workerContext(idleTools)).not.toContain('# 生成式 UI')
   expect(await workerContext(idleTools)).not.toContain('# 任务上报')
   documents = [{ yaml, enabled: ['worker'] }]
@@ -490,7 +609,9 @@ targets:
   const commonTools = await resolveTools()
   expect(taskNames(commonTools)).toContain('task_todo')
   expect(commonTools.declarations.map(tool => tool.name)).toContain('request_user_input')
+  expect(commonTools.declarations.map(tool => tool.name)).toContain('present')
   const managedContext = await workerContext(commonTools)
+  expect(managedContext).toContain('通过 `task_completed` 交付制品时，不要再调用 `present`。')
   expect(managedContext).toContain('## 用户待办和日程')
   expect(managedContext).toContain('`task_todo` 只登记需要用户本人推进的事')
   expect(managedContext).toContain('自己的执行步骤用 `todo_write` 管理')
@@ -541,6 +662,7 @@ targets:
     tracker.enter(message.id)
     const tools = await resolveTools()
     expect(taskNames(tools)).toEqual([])
+    expect(tools.declarations.map(tool => tool.name)).toContain('present')
     expect(renderPrompt(await f.ctx.systemPrompt.assemble({ scope: f.agent, toolStep: tools }))).not.toContain('# 任务上报')
     expect((await execute(tools, turn, String(turn))).results[0].result.isError).toBe(true)
   }

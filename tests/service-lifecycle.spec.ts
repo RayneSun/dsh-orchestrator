@@ -5,8 +5,10 @@ import { workerExecutionFixture } from './helpers/worker-execution.ts'
 import { WorkerCatalog, WORKER_PRESET } from '../src/workers/catalog.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { OrchestratorService } from '../src/service.ts'
-import { activateConversation } from '../src/state-machine.ts'
+import { activateConversation, pauseTask } from '../src/state-machine.ts'
 import { createConversation, createTask, taskSchema, taskTodoInputSchema, type ConversationRecord, type TaskRecord } from '../src/types.ts'
+import { taskPausedEvent } from '../src/interaction.ts'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 const dispatchReminder = '本次任务由主控分发，你需要积极使用 `task_*` 工具汇报进度及最终结果。'
 
@@ -80,6 +82,47 @@ function harness() {
 }
 
 describe('Worker 轮次结束结算', () => {
+  it('只有已暂停任务在重启后保留活动任务和续接凭据，并补齐会话状态', async () => {
+    const f = harness()
+    const at = '2026-12-18T06:32:00.000Z'
+    const paused = pauseTask(f.task, { reason: '等待调整', instruction: '返回原会话' },
+      { eventId: 'evt', queuedMessageIds: ['before-pause'] }, at)
+    f.tasks.set(paused.id, paused)
+    await f.service.recoverRuntimeState()
+    expect(f.tasks.get(paused.id)).toEqual(paused)
+    expect(f.conversations.get(f.conversation.id)).toMatchObject({ state: 'paused', activeTaskId: paused.id })
+    expect(f.service.deliverPendingTask).not.toHaveBeenCalled()
+  })
+
+  it('暂停前已排队的真人消息和日程不认领原任务', async () => {
+    const f = harness()
+    const queued = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '之前已发' }] })
+    const at = '2026-12-18T06:32:00.000Z'
+    const paused = pauseTask(f.task, { reason: '等待调整', instruction: '返回原会话' },
+      { eventId: 'evt', queuedMessageIds: [queued.id] }, at)
+    f.tasks.set(paused.id, paused)
+    await f.service.recoverRuntimeState()
+    const continuation = f.service.workerContinuation('worker', f.tracker)
+    f.tracker.start(2)
+    f.tracker.claim(queued, 2, at, continuation)
+    expect(f.tracker.active()).toBeUndefined()
+    f.schedule({ source: { kind: 'schedule' }, content: [{ type: 'text', text: '提醒' }] })
+    expect(f.tracker.active()?.origin.schedule).toBeDefined()
+    expect(f.tracker.active()?.origin.taskId).toBeUndefined()
+    expect(f.tasks.get(paused.id)).toEqual(paused)
+  })
+
+  it('其他工具调用归档的暂停事件不能替当前轮次结算', async () => {
+    const f = harness()
+    const execution = f.tracker.active()!
+    execution.concludingCalls = new Map([['actual-tool', []]])
+    vi.mocked(f.core.read).mockReturnValue({ requests: [],
+      updates: [{ callId: 'old-tool', rootCallId: 'old-tool', sessionId: 'worker', eventId: 'old',
+        update: { version: 1, status: taskPausedEvent, payload: { requestId: 'r', reason: '暂停', instruction: '继续' } } }] })
+    await f.end({ kind: 'completed' })
+    expect(f.tasks.get('task')?.status).toBe('failed')
+  })
+
   it('派发交接期间快速结算的任务仍记为已启动', async () => {
     const f = harness()
     f.service.deliverToWorker.mockImplementationOnce(async (_sessionId: string, taskId: string) => {
