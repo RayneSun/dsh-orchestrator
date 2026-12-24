@@ -24,7 +24,7 @@ import { DISPATCH_TOOL_PARAMETERS } from './tool-parameters.ts'
 import {
   capabilityCatalogRequestSchema, checkWorkerToolsRequestSchema, TYPERT_REMOTE,
   type CapabilityCatalog, type CapabilityCatalogRequest, type CheckWorkerToolsRequest, type CheckWorkerToolsResult,
-  type SetScheduleStatusRequest, type SnapshotRequest,
+  type OpenLeadRequest, type SetScheduleStatusRequest, type SnapshotRequest,
 } from './remote.ts'
 import { toJson } from './json.ts'
 import { isUnfinishedTask } from './task-lifecycle.ts'
@@ -50,6 +50,7 @@ import { normalizeProgressSteps } from './progress.ts'
 import { readModelAttribution, withModelAttribution } from './model-info.ts'
 import { buildChildWorkspace } from './workspaces.ts'
 import { orchestratorDomain } from './storage.ts'
+import { resolveLeadSession } from './lead-session.ts'
 import { buildPresetDefinitions, LEAD_PRESET } from './presets.ts'
 import { daydreamTools, MemoryRuntime } from './memory/runtime.ts'
 import { evolvedSkillProvider, isMemoryWrite, legacyMemoryPackage, memoryReadToolName, memorySkillName, memoryWrites } from './memory/names.ts'
@@ -486,8 +487,9 @@ export class OrchestratorService extends TypertRemoteService {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .map(task => {
         const active = this.activeScheduleIds.get(byId.get(task.conversationId)!.childSessionId)
-        const { settlement: _receipt, questionRequestId: _legacyRequestId, pauseSource: _pauseSource, ...record } = task
-        return { ...record, hasActiveSchedule: task.scheduleIds.some(id => active?.has(id)) }
+        const { settlement: _receipt, questionRequestId: _legacyRequestId, pauseSource, ...record } = task
+        return { ...record, ...(task.status === 'paused' && pauseSource?.requestId && { pauseRequestId: pauseSource.requestId }),
+          hasActiveSchedule: task.scheduleIds.some(id => active?.has(id)) }
       })
     const schedules = [...this.schedules().entries()]
       .map(([, item]) => item)
@@ -495,6 +497,19 @@ export class OrchestratorService extends TypertRemoteService {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .map(item => ({ ...item, conversationTitle: byId.get(item.conversationId)?.title ?? '' }))
     return { conversations, tasks, schedules }
+  }
+
+  /** 首次进入时只认领工作区内的根会话，后续导航不随最近访问的工作区变化。 */
+  async openLead({ workspaceId }: OpenLeadRequest): Promise<{ sessionId: string }> {
+    await this.ready
+    return this.serialize(async () => {
+      const bindings = this.requireDomain().table('bindings')
+      const bound = bindings.get('lead')?.sessionId
+      const sessionId = await resolveLeadSession(this.hostCtx, workspaceId, bound,
+        () => new Set([...this.conversations().entries()].map(([, c]) => c.parentSessionId)))
+      if (sessionId !== bound) await bindings.put('lead', { sessionId })
+      return { sessionId }
+    })
   }
 
   async snapshot(request: SnapshotRequest): Promise<Snapshot> {
@@ -1154,15 +1169,17 @@ export class OrchestratorService extends TypertRemoteService {
     return [...this.conversations().entries()]
       .map(([, conv]) => conv)
       .filter(conv => conv.parentSessionId === parentSessionId)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .map(conv => {
         const active = conv.activeTaskId ? this.taskById(conv.activeTaskId) : undefined
         const last = conv.lastTaskId ? this.taskById(conv.lastTaskId) : undefined
+        const taskUpdatedAt = (active ?? last)?.updatedAt
+        const updatedAt = taskUpdatedAt && taskUpdatedAt > conv.updatedAt ? taskUpdatedAt : conv.updatedAt
         return {
-          id: conv.id, title: conv.title, type: conv.type, state: conv.state, updatedAt: conv.updatedAt,
+          id: conv.id, title: conv.title, type: conv.type, state: conv.state, updatedAt,
           summary: rosterTaskSegment(active, last),
         }
       })
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
   }
 
   private renderRoster(parentSessionId: string): string {

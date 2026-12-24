@@ -19,6 +19,7 @@ function read(relative) {
 
 const requiredExports = [
   ['.', './lib/index.js'],
+  ['./icon', './assets/icon.svg'],
   ['./client', './lib/client.js'],
   ['./typert', './lib/typert.host.js'],
   ['./remote', './lib/typert.remote-client.js'],
@@ -51,7 +52,8 @@ if (pkg.peerDependencies?.[corePackage] !== '^0.3.0' || pkg.peerDependenciesMeta
   || !pkg.dsh.client.inject.includes(corePackage)) {
   fail('Interaction Core ^0.3.0 must be a required peer and be injected into the Web client')
 }
-if (pkg.devDependencies?.[corePackage] !== '0.3.0') {
+const coreTarball = `${pkg.publishConfig.registry}${corePackage}/-/dsh-interaction-core-0.3.0.tgz`
+if (!['0.3.0', coreTarball].includes(pkg.devDependencies?.[corePackage])) {
   fail('Development must use Interaction Core 0.3.0')
 }
 
@@ -68,7 +70,7 @@ const { TYPERT: host } = await import(new URL('../lib/typert.host.js', import.me
 const { TYPERT_REMOTE: remote } = await import(new URL('../lib/typert.remote-client.js', import.meta.url))
 validateTypertManifest(pkg.name, host)
 if (host?.face !== 'host') fail('host typert face missing')
-const expectedIds = ['snapshot', 'setScheduleStatus', 'checkWorkerTools', 'capabilityCatalog']
+const expectedIds = ['openLead', 'snapshot', 'setScheduleStatus', 'checkWorkerTools', 'capabilityCatalog']
   .map(method => `${pkg.name}#orchestrator/${method}`).sort()
 for (const [label, manifest, descriptors] of [
   ['host', host, host?.invocations],
@@ -96,8 +98,27 @@ const [report] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json'],
   encoding: 'utf8',
 }))
 const packed = new Set((report?.files ?? []).map(file => file.path))
+if (pkg.exports['./locale/*.json'] !== './locale/*.json' || JSON.parse(read('locale/en.json')).meta?.title !== 'Navi') {
+  fail('DSH plugin title must be available through the locale export')
+}
+if (pkg.icon !== pkg.exports['./icon']) fail('plugin manifest and icon export must use the same artwork')
+const mark = read('assets/lead-mark.svg').match(/<path [^>]*d="([^"]+)"/)?.[1]
+for (const path of ['assets/icon.svg', 'assets/lead-mark.svg']) {
+  const svg = read(path)
+  if (!mark || !svg.includes(`d="${mark}"`) || !svg.includes('fill-rule="evenodd"')) fail(`invalid lead mark: ${path}`)
+  if (!packed.has(path) || !client.includes(Buffer.from(svg).toString('base64'))) fail(`missing or stale lead artwork: ${path}`)
+}
+for (const [, icon] of read('src/client/styles.css').matchAll(/url\(\.\/board\/assets\/([\w-]+\.svg)\)/g)) {
+  const path = 'lib/assets/' + icon
+  if (!packed.has(path) || !client.includes(`plugins/${pkg.name}/assets/${icon}`)) fail(`missing board icon: ${icon}`)
+  if (!readFileSync(join(root, path)).equals(readFileSync(join(root, 'src/client/board/assets', icon)))) {
+    fail(`board icon differs from its design asset: ${icon}`)
+  }
+}
 for (const required of [
   'package.json',
+  'locale/en.json',
+  'locale/zh.json',
   'cordis.patch.yml',
   'README.md',
   'LICENSE',

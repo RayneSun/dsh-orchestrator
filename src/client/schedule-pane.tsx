@@ -12,16 +12,17 @@ import { dateKey, scheduleDayRange, scheduleEndMs, toCalendarEvent, unscheduledI
 const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'] as const
 
 /** 日程页：Breezy 月历色条 + 选中日列表 + 未安排待办，行组件与看板共用。 */
-export function SchedulePane({ schedules, onToggle, onOpenAttachment, showToast }: {
+export function SchedulePane({ dates, schedules, onToggle, renderAttachment, showToast }: {
+  dates: { date?: string }
   schedules: ScheduleSnapshot[]
   onToggle: (schedule: ScheduleSnapshot) => void
-  onOpenAttachment: (schedule: ScheduleSnapshot, path: string) => void
+  renderAttachment: (schedule: ScheduleSnapshot, path: string, label?: string) => React.ReactNode
   showToast: (text: string) => void
 }): React.ReactElement {
   const now = useMemo(() => new Date(), [schedules])
   const todayKey = dateKey(now)
   const [viewTitle, setViewTitle] = useState(`${now.getFullYear()} 年 ${now.getMonth() + 1} 月`)
-  const [selected, setSelected] = useState(todayKey)
+  const [selected, setSelected] = useState(dates.date ?? todayKey)
   const calendarRef = useRef<CalendarRef>(null)
   const calendarRootRef = useRef<HTMLDivElement>(null)
 
@@ -41,6 +42,7 @@ export function SchedulePane({ schedules, onToggle, onOpenAttachment, showToast 
   const selectDate = (key: string): void => {
     const api = calendarRef.current?.getApi()
     if (api && key.slice(0, 7) !== dateKey(api.getDate()).slice(0, 7)) api.gotoDate(key)
+    dates.date = key
     setSelected(key)
   }
   const shiftMonth = (delta: number): void => {
@@ -59,7 +61,7 @@ export function SchedulePane({ schedules, onToggle, onOpenAttachment, showToast 
   }
   const dayList = (group: ScheduleSnapshot[], label?: string, overdueGroup = false) => <>
     {label && <div className={`dsho-groupLabel${overdueGroup ? ' overdue' : ''}`}>{label}</div>}
-    <ScheduleList schedules={group} onToggle={onToggle} onOpenAttachment={onOpenAttachment} showToast={showToast} boxed={false} showSource />
+    <ScheduleList schedules={group} onToggle={onToggle} renderAttachment={renderAttachment} showToast={showToast} boxed={false} showSource />
   </>
 
   return <div>
@@ -80,7 +82,7 @@ export function SchedulePane({ schedules, onToggle, onOpenAttachment, showToast 
           ref={calendarRef}
           plugins={[dayGridPlugin, interactionPlugin, breezyThemePlugin]}
           initialView="dayGridMonth"
-          initialDate={now}
+          initialDate={selected}
           now={now}
           locale="zh-cn"
           firstDay={1}
@@ -152,7 +154,7 @@ export function SchedulePane({ schedules, onToggle, onOpenAttachment, showToast 
         <span className="dsho-unscheduledCount">{unscheduled.length}</span>
         <span className="dsho-unscheduledRule">优先级优先 · 同级近期创建在前</span>
       </div>
-      <ScheduleList schedules={unscheduled} onToggle={onToggle} onOpenAttachment={onOpenAttachment} showToast={showToast} boxed={false} showSource />
+      <ScheduleList schedules={unscheduled} onToggle={onToggle} renderAttachment={renderAttachment} showToast={showToast} boxed={false} showSource />
     </section>}
   </div>
 }

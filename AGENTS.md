@@ -1,4 +1,4 @@
-# AGENTS.md — dsh-orchestrator 开发指引
+# AGENTS.md — Navi 开发指引
 
 面向接管本仓库的 AI 编码助手。读完本文件再动手。版本以 [package.json](package.json) 为准，文档入口见 [README.md](README.md)。
 
@@ -6,7 +6,7 @@
 
 `@cmjt/dsh-orchestrator` 是 DSH 的编排插件，开发与验收基线为 DSH `0.3.0-rc.3`。支持范围见 `package.json` 的 `engines.dsh`。在同一 profile 安装并启用必需的配套插件 `@cmjt/dsh-interaction-core@^0.3.0`。
 
-- **Lead**（主会话，预设 `may-orchestrator-lead`）：理解需求、路由、派发、转发结果。继承工具使用 `capabilities.ts` 生成的封闭 allow。完整 persona 排除普通系统提示段，自身挂载编排和 Core 提问工具。
+- **Lead**（司南，预设 `may-orchestrator-lead`）：理解需求、路由、派发、转发结果。继承工具使用 `capabilities.ts` 生成的封闭 allow。完整 persona 排除普通系统提示段，自身挂载编排和 Core 提问工具。
 - **Worker**（持久**根会话**，预设 `may-orchestrator-worker`）：执行任务。由 `agents.create` 创建，与主会话同为一等会话，可使用原生日程。通用执行采用内置与启用模块的工具和 Skill 白名单，问答及展示由 Interaction Core 提供。专用 Worker 依自己的预设装配。
 - 两层领域模型：**Conversation**（持久子会话/工作流）1—N **TaskRun**（一次派发）。
 - 技术栈：pnpm + TypeScript + Cordis + Zod + tsdown + vitest。构建入口包括主插件、client、typert host/remote 和通用执行的 worker-runtime。
@@ -24,12 +24,14 @@
 
 ## 正式发包
 
-1. 同步远端 `main`，核对上一正式版、远端标签、GitHub Release 和 Verdaccio。确认新版本后，在 `main` 更新版本、相关文档和发布说明。
+1. 同步远端 `main`，核对上一正式版、远端标签、GitHub Release 和 Moma 私库。确认新版本后，在 `main` 更新版本、相关文档和发布说明。
 2. 扫描待提交代码和入包文件中的凭据、本地配置及运行日志。按下方命令检查。互不依赖的检查并行，同一快照的检查只跑一次。
 3. 从 `main` 构建并正式打包一次，归档放在项目根目录 `dist/`。记录 tgz 绝对路径和摘要。提交发布版本，在该提交创建 `v<version>` 标签，只推送 `main` 和本次标签。保留历史版本。
-4. 用同一份 tgz 并行发布 GitHub Release 和私有 Verdaccio。GitHub Release 上传构建后的 tgz 和项目需要的附加资产。私库执行 `npm publish <tgz绝对路径> --registry http://36.138.53.195:4873/`。
+4. 用同一份 tgz 并行发布 GitHub Release 和 Moma 私库。GitHub Release 上传构建后的 tgz 和项目需要的附加资产。私库执行 `npm publish <tgz绝对路径> --registry http://moma.hq.cmcc/moma-harness/npm/`。
 5. 核对远端标签、GitHub Release 资产和私库中的精确版本。渠道提供摘要时，用元数据对照指纹。任一渠道失败，保留原始 tgz，只补发缺失渠道。清理本地旧包前确认它未被运行环境或回滚引用。3080 部署单独执行。
 6. 每个项目双渠道验证通过后，报告版本、提交和两个发布链接，并单独给用户**一句可直接发群的更新说明**。写明项目名、版本和最重要的用户可见变化，用一句话说完。
+
+私库元数据中的 `dist.tarball` 当前缺少路径前缀。下载和校验时使用完整归档地址 `http://moma.hq.cmcc/moma-harness/npm/<包全名>/-/<无 scope 的包名>-<版本>.tgz`。
 
 ### 本项目检查
 
@@ -76,10 +78,10 @@ npm pack --pack-destination dist
 | `storage.ts` / `workspaces.ts` | 存储域与子工作区路径 |
 | `memory/` | 内置长期记忆、Markdown 读取、旧目录迁移、三种预设的记忆装配与宿主目录授权 |
 | `client/Board.tsx` | 会话与日程页签、数据刷新和回调协调 |
-| `client/task-attention.ts` | 主控会话成功派发后激活看板，新派发和新待答自动展开；待答时已可见的看板保留高亮 |
-| `client/Board.tsx` / `client/task-box.tsx` | 共享问题视图、任务时间线与 Core 展示 |
+| `client/task-attention.ts` | 共享快照订阅；新派发、当前轮新增待答或进入暂停时只在右栏空闲时唤起看板 |
+| `client/Board.tsx` / `client/board/` | 会话列表、共享问题视图、快照投影、最新任务与资源操作 |
 | `client/schedule-list.tsx` / `schedule-pane.tsx` | 两页共用日程行 / FullCalendar Breezy 月历、选中日与未安排分组 |
-| `client/schedule-calendar.ts` / `schedule-ordering.ts` / `fullcalendar-styles.ts` | 月历事件与包含式尾日适配 / 日程排序 / 主题 CSS 构建期内联 |
+| `client/schedule-calendar.ts` / `schedule-ordering.ts` / `tsdown.config.ts` | 月历事件与包含式尾日适配 / 日程排序 / 主题 CSS 构建期内联 |
 
 ### 状态机（src/types.ts + src/state-machine.ts）
 
@@ -94,7 +96,7 @@ npm pack --pack-destination dist
 - 终态投递（delivery outbox）由状态机在迁移时统一挂起，**不要**在创建任务或别处预挂 `delivery: pending`（否则看板对运行中任务误报"同步中"）。
 - **终态投递开关**：`OrchestratorService.static Config`（schemastery）声明 3 个 volatile 布尔（deliverOnCompleted/Failed/Interrupted，默认全部 true；input_required 恒不投递，无对应开关或死字段）。volatile 改动经 loader `_commitVolatile` 即时生效、不重启 fiber；服务构造器第二参数接收 volatile 引用（`.get()` 实时读）。判定收敛在纯函数 `deliveryEnabledFor(toggles, status)` 与 `gateTaskDelivery(task, toggles)`（state-machine.ts），挂接点：reportFromWorker 两处 transitionTask 后、onWorkerTurnEnd（manual_stop/failed）、failLaunch、deliverPendingTask 兜底（关闭时清掉存量 pending，不补投）。语义分界：开关只影响"消息是否回投主会话"，上报的状态与进展总是持久化并更新 roster/看板——silent 是整会话不投，开关是按状态不投。
 - **Worker 默认模型**：Config 另有 volatile `workerProvider/workerModel/workerReasoningEffort`（空串=未设置）；设置卡片从 `remote.session.modelCatalog()` 渲染模型与推理强度下拉框。新 common Worker 优先使用目录中可用的默认设置，否则沿用 Lead pending → 最近请求头 → 全局默认；旧 common Worker 仅在原模型明确不在目录时通过 `agent.model.current()/select()` 检查/重选，目录查询失败不乱切换，也不重建会话。
-- **设置页（客户端）**：`src/client/settings-card.tsx` 注册 `plugins.item` 槽，入口为插件 → 内置插件配置 → 主控模式。设置命名空间为 `may-dsh-orchestrator`。随包模块默认启用所有已声明的配套。现有配套的开关立即保存，字段编辑单独暂存，二者都用版本校验合并当前配置。默认模型和通知共用单独的设置表单。`@deepseek-ai/dsh-client-ui-primitives` 和 `dsh-client-store` 由 ModuleLoader 提供，`dsh.client.immediately: true` 保证插件管理页打开时槽位已注册。
+- **设置页（客户端）**：`src/client/settings-card.tsx` 注册 `plugins.item` 槽，入口为插件 → 内置插件配置 → 司南·设置。设置命名空间为 `may-dsh-orchestrator`。随包模块默认启用所有已声明的配套。现有配套的开关立即保存，字段编辑单独暂存，二者都用版本校验合并当前配置。默认模型和通知共用单独的设置表单。`@deepseek-ai/dsh-client-ui-primitives` 和 `dsh-client-store` 由 ModuleLoader 提供，`dsh.client.immediately: true` 保证插件管理页打开时槽位已注册。
 - 状态修改走 `service.serialize()` 串行链。改单依次写入后继 Task、旧 Task 和 Conversation 的 `activeTaskId`，随后撤销旧执行并注入新需求。可恢复写入失败时补偿已写的 Task。三笔写入分属不同记录，进程崩溃由启动恢复处理。
 
 ### Worker 会话生命周期（根会话，0.3.2 起）
@@ -179,7 +181,7 @@ Lead 派发的 `task_running`、`task_completed`、`task_failed` 共用受管轮
 - **0.3.19 破坏性变更**：Task 顶层保存 result/artifacts/card/error/reasonCode，删除 report/fail。domain v3 不接纳旧域，已删除 migrateRecord 与 compatibleVersions；不要静默丢字段、搬旧包裹数据或修改旧域版本戳。升级前备份旧域，并停用旧 Worker 绑定的宿主定时任务；新建 Lead/Worker 会话。
 - `snapshotResultSchema` 与持久化 schema 同源，`hasActiveSchedule` 由 snapshot 投影。看板使用 `snapshot` 与 `setScheduleStatus`，设置使用 `capabilityCatalog` 读取 Standard 能力，并使用 `checkWorkerTools` 按目标预设检查工具注册。问答和媒体由 Core 提供。
 - 日程由 planScheduleChanges 整批校验后写入，成功后广播一次变更；只保证校验失败零写入，不承诺 I/O 失败的跨记录原子性。
-- 存储位于 ~/.dsh/storages/orchestrator/（domain v3，per-record，conversations/tasks/schedules）；旧 orchestrator.json 同样需要备份移出。详见 docs/board-api.md 与 docs/deployment.md。
+- 存储位于 `~/.dsh/storages/orchestrator/`（domain v3，per-record，`conversations`、`tasks`、`schedules`、`bindings`）。旧 `orchestrator.json` 同样需要备份移出。详见 [看板接口](docs/board-api.md)与[部署与回滚](docs/deployment.md)。
 - 子会话 transcript：`~/.dsh/sessions/<workspace-encoded>/<childSessionId>/session.v4.jsonl.zstd`，用 `zstd -dc` 解压排查真实轮次；`turn/end` 的 reason 是判断手动停止/改单的依据。
 
 ## 代码约定
@@ -188,7 +190,7 @@ Lead 派发的 `task_running`、`task_completed`、`task_failed` 共用受管轮
 - 新语义先在 state-machine/types 层落纯函数 + 单测，再接 service。
 - 状态字面量列表用 types.ts 的常量（activeTaskStatuses / terminalTaskStatuses / blockReasonCodes），不要再散落状态数组；仅内部使用的常量不要 export。
 - 日志用 `hostCtx.logger.info/warn`，英文即可；面向用户的文案一律中文。
-- 看板文案与状态标签中文；新增 TaskStatus/ConversationState 时同步 task-box.tsx 的标签、Board.tsx 的会话聚合与 styles.ts 的 badge 颜色。
+- 看板文案与状态标签中文。新增 TaskStatus 或 ConversationState 时同步 latest-task.tsx、Board.tsx 的标签、projection.ts 的状态排序和 styles.css 的状态颜色。
 - 死代码及时删（已清理：scene 四模式、PLAN.md、subagent 时代 settled 双重拦截、{{cwd}} suffix 等），不要留兼容分支以外的旧代码。
 
 ## 常见坑

@@ -285,6 +285,7 @@ const baseTaskSchema = z.object({
   pauseSource: z.object({
     eventId: trimmed,
     queuedMessageIds: z.array(trimmed),
+    requestId: trimmed.optional(),
   }).strict().optional(),
   pausedMs: z.number().int().nonnegative().optional(),
   lastResumedAt: z.string().optional(),
@@ -341,6 +342,7 @@ export type TaskStatus = TaskRecord['status']
 export type BlockReasonCode = (typeof blockReasonCodes)[number]
 
 const snapshotTaskSchema = taskSchema.omit({ settlement: true, questionRequestId: true, pauseSource: true }).extend({
+  pauseRequestId: trimmed.optional(),
   /** 由关联 scheduleIds 与原生活动定时任务实时推导，不落库；无活动关联明确返回 false。 */
   hasActiveSchedule: z.boolean().default(false),
 })

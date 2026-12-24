@@ -10,7 +10,7 @@ import { createConversation, createTask, taskSchema, taskTodoInputSchema, type C
 import { taskPausedEvent } from '../src/interaction.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
-const dispatchReminder = '本次任务由主控分发，你需要积极使用 `task_*` 工具汇报进度及最终结果。'
+const dispatchReminder = '本次任务由司南分发，你需要积极使用 `task_*` 工具汇报进度及最终结果。'
 
 it('创建 Worker 时先挂载预设，而不只写入 session header', async () => {
   const mount = vi.fn(async () => ({ id: 'may-orchestrator-worker' }))

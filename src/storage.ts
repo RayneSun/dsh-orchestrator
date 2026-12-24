@@ -15,6 +15,7 @@ export const orchestratorDomain = defineDomain({
   version: 3,
   layout: 'per-record',
   tables: {
+    bindings: domainTable<string, { sessionId: string }>(z.strictObject({ sessionId: z.string().min(1) })),
     conversations: domainTable<string, ReturnType<typeof conversationSchema.parse>>(conversationSchema),
     tasks: domainTable<string, TaskRecord>(storedTaskSchema),
     schedules: domainTable<string, ReturnType<typeof scheduleObjectSchema.parse>>(scheduleObjectSchema),

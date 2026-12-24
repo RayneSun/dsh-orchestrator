@@ -13,9 +13,15 @@ const requirePpt = createRequire(join(ppt, 'package.json'))
 const { build } = requirePpt('esbuild')
 const { buildOutlineEditor } = await import(pathToFileURL(join(ppt, 'scripts/build-outline-editor.mjs')).href)
 const sdk = dirname(requirePpt.resolve('@deepseek-ai/dsh-client-ui-primitives/client'))
-const theme = process.env.DSH_DEMO_THEME
-  ? resolve(process.env.DSH_DEMO_THEME)
-  : dirname(requirePpt.resolve('@deepseek-ai/dsh-client-ui-theme/package.json'))
+function themeDirectory() {
+  if (process.env.DSH_DEMO_THEME) return resolve(process.env.DSH_DEMO_THEME)
+  try { return dirname(requirePpt.resolve('@deepseek-ai/dsh-client-ui-theme/package.json')) }
+  catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND') throw error
+    throw new Error('找不到 DSH Web 主题。请用 DSH_DEMO_THEME 指向与 PPT Workflow 的 Web 组件库同版本的主题包。')
+  }
+}
+const theme = themeDirectory()
 const readPackage = async dir => JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'))
 const [pkg, sdkPackage, themePackage] = await Promise.all([readPackage(root), readPackage(dirname(sdk)), readPackage(theme)])
 if (sdkPackage.version !== themePackage.version) {
@@ -64,7 +70,7 @@ const { metafile } = await build({
   bundle: true, metafile: true, platform: 'browser', format: 'esm', target: 'es2024',
   jsx: 'automatic', minify: true, legalComments: 'inline',
   tsconfigRaw: { compilerOptions: { jsx: 'react-jsx' } },
-  loader: { '.woff': 'file', '.woff2': 'file', '.ttf': 'file' },
+  loader: { '.woff': 'file', '.woff2': 'file', '.ttf': 'file', '.svg': 'file' },
   define: {
     'process.env.NODE_ENV': '"production"',
     PPT_OUTLINE_EDITOR_VERSION: JSON.stringify(editorVersion),
@@ -98,5 +104,7 @@ for (const name of Object.keys(metafile.outputs).sort()) hash.update(await readF
 hash.update(editor.contents)
 const buildId = hash.digest('hex').slice(0, 8)
 const html = await readFile(join(source, 'index.html'), 'utf8')
-await writeFile(join(output, 'index.html'), html.replaceAll('{{build}}', buildId))
+const icon = Object.keys(metafile.outputs).find(file => metafile.outputs[file].inputs['assets/icon.svg'])
+if (!icon) throw new Error('缺少主控图标')
+await writeFile(join(output, 'index.html'), html.replaceAll('{{build}}', buildId).replace('{{icon}}', icon.split('/').at(-1)))
 console.log(`Demo 已构建 ${output} (${buildId}，${bundled.bytes} bytes)`)

@@ -1,6 +1,6 @@
-# dsh-orchestrator 任务看板数据接口（v0.4.4）
+# Navi 任务看板数据接口
 
-> 面向下游（移动端 App）开发者。本文档描述 DSH Orchestrator 插件在 DSH Web（默认 `http://127.0.0.1:3080`）中暴露的任务看板数据结构、状态定义、同步机制与展示建议。
+> 面向下游应用开发者，对应仓库 `main` 的当前接口。正式版本请使用对应 Release 附带的接口文档。
 
 任务通过 `pendingRequests` 投影待答，通过 `uiRef` 引用 Interaction Core 的展示。当前配套版本见 [部署与回滚](deployment.md)。
 
@@ -13,6 +13,10 @@
 包身份为 `@cmjt/dsh-orchestrator`，typert descriptor 前缀为 `@cmjt/dsh-orchestrator#orchestrator/`；DSH 暴露的方法路径仍为 `orchestrator/<method>`。
 
 ### 1.2 远程方法
+
+**openLead**（打开司南）
+
+调用 `orchestrator/openLead`，请求为 `{ workspaceId?: string }`，返回 `{ sessionId: string }`。首次进入时，按有任务记录、有对话内容、空白会话的顺序，在可访问的司南根会话中选择。同一档优先复用最近更新的会话。找不到候选时在指定工作区创建。绑定保存在同一存储域的 `bindings/lead.json` 中，后续可跨工作区复用。已绑定会话被归档或失去访问权限时返回错误。此方法只在主动打开司南时调用。
 
 **snapshot**（拉取全量）：
 
@@ -88,6 +92,7 @@ Task 是子会话内的一条工作记录（一次 dispatch 或改单）。
 | progressNote | string? | 一句话进展汇报（拟人风格，实时刷新） |
 | pendingRequests | `{ requestId: string, title: string }[]?` | 当前任务关联的 Core 待答摘要，以 Worker 会话为读取范围 |
 | pause | `{ reason: string, instruction: string, pausedAt: string }?` | 暂停文案和时间。打开所属 Conversation 的 childSessionId |
+| pauseRequestId | string? | 暂停时投影已核验的 Core 请求 ID。旧记录可缺省，恢复时清除 |
 | pausedMs | number? | 已结束的暂停累计毫秒数，缺省为 0 |
 | lastResumedAt | string(ISO 8601)? | 最近一次续接时间 |
 | questions / answers | array? | 旧任务的只读问题与答案留痕 |
@@ -126,7 +131,7 @@ Worker 使用 Core 的 `request_user_input` 或业务 `ask`。看板在 Worker �
 
 Lead 自己的通用提问仅显示在 Lead 会话。Core 处理等待、作答、媒体与撤销，停止和改单时未回答的请求失效。重启后的历史交互只读。
 
-`uiRef` 由 Worker 执行中的 `create_ui` 创建。Orchestrator 验证归属后在终态保存引用，向 Lead 投递前授予指定展示和必要素材的只读访问。看板只读展示旧任务的题干、选项、答复及素材名称。旧相对路径缺少已归档的 Core 媒体授权，历史看板仅展示素材名称。只有旧 `card` 的待投递任务会把正文与制品回投给 Lead，卡片仍可通过看板回看。
+`uiRef` 由 Worker 执行中的 `create_ui` 创建。Navi 验证归属后在终态保存引用，向 Lead 投递前授予指定展示和必要素材的只读访问。看板只读展示旧任务的题干、选项、答复及素材名称。旧相对路径缺少已归档的 Core 媒体授权，历史看板仅展示素材名称。只有旧 `card` 的待投递任务会把正文与制品回投给 Lead，卡片仍可通过看板回看。
 
 Worker 需要交付卡片时填写 `task_completed.uiRef`。若把完整的 `dsh-ui` 引用围栏写进 `result`，Host 会提取单个引用并按同一规则验证归属。重复的同一围栏会合并，出现不同引用时由 Worker 明确选择一张再提交。
 
@@ -198,6 +203,8 @@ task_todo           { create?: ScheduleNew[], update?: ScheduleUpdate[] }   日�
 
 受管业务工具先保存现场，通过当前问题的 `run.push` 发送 `orchestrator.task.paused@1`，负载为 `{ requestId, reason, instruction }`，幂等键建议使用 `pause:${requestId}`。三个字段都是非空字符串，最大长度分别为 200、120 和 500。收到 accepted 或 duplicate 后完成原问题的成功回执，再通知 DSH 结束本轮。受管运行可用 `orchestrator.taskPauseProtocolVersion === 1` 检测支持。Host 核对同一根工具调用的成功回执、`concludesTurn` 和正常轮次结束后提交暂停。
 
+看板通过 Core 的 RequestView 观察本窗口的提交回执。答复被接受，且暂停快照匹配当前司南会话、子会话、活动任务和请求时，复用「打开子会话」入口。切走或超时后仍可手动打开。快照不暴露内部暂停事件和队列消息 ID。
+
 发送到原子会话的首条合格真人消息进入新轮次时恢复同一 Task。Host 在工具清单捕获前装配本轮任务工具和提示词，入轮后持久化并广播 `commands/change`。打开历史、保存草稿、暂停前已在队列中的输入和单独触发的原生日程均保持暂停。合格真人消息和日程同批进入时仍可续接。重启保留已经落库的暂停任务。
 
 [从产品源码构建暂停与续接演示](demo/README.md)
@@ -206,15 +213,17 @@ task_todo           { create?: ScheduleNew[], update?: ScheduleUpdate[] }   日�
 
 | TaskStatus | 建议文案 | 颜色 |
 |---|---|---|
-| queued / running | 进行中 | 蓝 |
+| queued | 排队中 | 蓝 |
+| running | 进行中 | 蓝 |
 | input_required | 待你操作 | 橙/警告 |
+| paused | 任务暂停 | 橙/警告 |
 | completed | 已完成 | 绿 |
 | failed | 失败 | 红 |
-| interrupted | 已停止 | 灰 |
+| interrupted | 已中断 | 灰 |
 
 会话头徽标跟随最新任务；静默显示 🚫；Conversation 与 Task 各自的 `hasActiveSchedule` 显示 ⏰。Conversation 只要仍有原生活动 schedule 就显示（兼容未关联的旧数据），Task 只显示自己的活动关联。
 
-**消费方聚合规则**：非 idle 会话以 `Conversation.state` 为准，idle 会话回查最近任务状态。待答和暂停同步体现在会话与活动任务上。
+Web 看板优先显示当前轮的待答状态，其次使用该轮任务的状态。按 `activeTaskId ?? lastTaskId` 查不到有效任务时使用 `Conversation.state`。
 
 ## 8. ProgressStep（多步骤进度）
 
@@ -236,20 +245,19 @@ App 渲染建议：列表 + 勾（completed）/ 转（in_progress）/ 空（pend
 
 投递开关：completed / failed / interrupted 默认开；input_required 恒为关（问题卡只在看板 + 子会话渲染，主会话不参与）。
 
-## 10. 看板层级与展示建议
+## 10. Web 看板展示
 
-标题行下方有独立的维度页签：**会话**（会话页）与 **日程**（日历页）。停留在日程页时若有任务更新，会话页签显示未读提醒点（颜色跟最新任务状态：运行/完成绿、失败红、待操作橙），点击看板页签即清除。
+司南页头「子会话」「日程」分别打开 DSH 原生标签 `orchestratorBoard` 和 `orchestratorSchedule`，两者可同时保留。空白会话由欢迎页操作区提供同样的入口。日程或文件处于前台时，新任务只更新提醒点。司南、看板、来源引用与可视化标签共享同一父会话的快照订阅。
 
-**看板页（会话页）**：
+- 按 `activeTaskId ?? lastTaskId` 定位当前轮，校验主会话和子会话归属。失效指针显示刷新入口。点击会话标题展开或收起详情，历史轮次留在子会话。
+- 按待操作、暂停、失败、进行中、排队、初始化、中断、完成、空闲排序。同状态下有 pending 用户日程的会话优先，再按更新时间降序和会话 ID 排序。前三类归入「优先处理」。其余按本地周一划分本周、上周、更早，时间顺序回跳时用行内标记。
+- 折叠保留待答、暂停、用户日程、模型、创建与更新时间、耗时和进入子会话的入口。定时与静默图标分别来自会话的 `hasActiveSchedule` 和当前任务的 `silent`。原生定时与用户日程独立。
+- 待答入口取当前轮的 `pendingRequests`，按 `requestId` 去重。答题走 Core 的 `RequestView` 和 `CardDialog`。点击任务制品或日程附件时按来源 Worker 会话读取当前文件，预览与下载分开。可视化标签按原任务 ID 读取 `uiRef`，历史 `card` 只读。
+- 首条进度到达前，排队和执行中各自显示等待提示。进行中默认折叠，常显 header 和 progressNote。没有进度正文时可显示 progressSteps 中正在执行的步骤。存在步骤时，点击标题展开清单和完成数。新快照保留当前折叠选择。底栏取任务更新时间，恢复执行时用「已恢复」替代耗时。任务结束后保留真实结果和可操作的文件卡。
+- 司南图标随 DSH 的 turn-process 行挂载。轮次开始即显示，思考、调用工具和输出正文期间保持可见。原生耗时、折叠、停止和失败提示均由 DSH 控制。司南原生文件卡的下载操作使用当前会话、事件序号和文件索引匹配 present 记录，沿用 DSH 的文件读取、保存和预览。
+- 同轮只有一条 orchestrator 类型的 turn-trigger 时，通过已送达的 delivery.messageId 唯一匹配子会话，将该行替换为图标右侧的来源链接。普通消息、定时、context、未匹配和重复 ID 保留原生展示。来源、本窗口确认的暂停操作和「打开子会话」均通过 DSH 原生导航进入 Worker，只有这条路径提供「返回司南」。
 
-1. **会话卡片**：chevron + 属性图标（🚫/⏰）+ title + 最新任务状态徽标 + 打开子会话按钮。
-2. **折叠态**：保留问题卡、暂停提示、历史会话处理入口与日程框。暂停期间以暂停时间截止并扣除累计等待时间。
-3. **问题入口**：位于日程框上方，warn 色入口卡；点击后打开与会话内相同的弹窗。弹窗支持单选、多选、custom 输入，选项预览图片可直接点选；作答后入口消失。
-4. **日程框**：位于工作区行上方；折叠/展开恒显；框头 `日程 · N 项待处理`（0 项为“全部完成”）；done/cancelled 灰显划线；优先级胶囊 P0/P1/P2/P3，颜色红/橙/黄/绿；时间窗/提醒渲染为胶囊。
-5. **任务框**：圈住多轮；默认折叠只显示最新一轮，框头 `N 轮 · 显示最新`，可展开全部。
-6. **任务行**：状态徽标 + subject（有卡片时附卡片徽标）；下一行 `header: progressNote`（running 带 shimmer）；失败可展开错误；completed/input_required 可展开结果/作答；completed 的卡片可展开原始 JSON 预览；浅灰脚注包含创建时间、实时耗时和右对齐的“本次结果由…提供”，路由不一致时悬浮可分别查看传入/返回模型。
-
-**日程页（日历页）**：
+**日程页（日历页）**
 
 - 月历：FullCalendar Breezy / Indigo，周一起始，‹ / 今天 / › 导航；今天与选中日高亮；日程按 P0 红、P1 橙、P2 黄、P3 绿显示色条，跨天连续、跨周自动续接，高密度日期折叠为「+N」。
 - 选中日列表：默认今天；标题「M 月 D 日 周X · N 项」；已过期未完成的日程置顶「已过期」分组（红字）；每行下方「来自 {conversationTitle}」来源回链。
@@ -271,4 +279,4 @@ Worker 通过 `task_completed.artifacts` 提交工作区内的文件，成功结
 
 专用 Worker 的制品工具可在有效的受管调用中使用 `ctx.orchestrator.registerWorkerArtifactDelivery(exec, { path, deliveryId })`。`path` 使用 Worker 工作区相对路径，`deliveryId` 使用 Core 中同一动作的 ID。登记回执含任务 ID、派发代次、源会话、调用和根调用 ID，以及真实路径和 SHA-256。工具成功且制品出现在 `task_completed.artifacts` 后，登记随任务结算持久化。
 
-Lead 在对应结果通知的轮次调用原生 `present` 后，Orchestrator 读取 `deliverables/presented`，校验通知、当前工作区归属和文件摘要，再用 Core 的 `confirmDelivery(sourceSessionId, deliveryId, { presentationSessionId, callId, fileIndex, artifactId })` 关联文件卡。相同制品再次呈现时采用更新的实际坐标，保留同一动作。
+Lead 在对应结果通知的轮次调用原生 `present` 后，Navi 读取 `deliverables/presented`，校验通知、当前工作区归属和文件摘要，再用 Core 的 `confirmDelivery(sourceSessionId, deliveryId, { presentationSessionId, callId, fileIndex, artifactId })` 关联文件卡。相同制品再次呈现时采用更新的实际坐标，保留同一动作。

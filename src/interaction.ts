@@ -74,7 +74,7 @@ export function workerPause(core: InteractionCore, sessionId: string, execution:
       if (!requests.some(request => request.sessionId === sessionId && request.callId === callId
         && request.rootCallId === callId && request.requestId === requestId
         && request.status === 'resolved' && request.result?.status === 'succeeded')) continue
-      return { details: { reason, instruction }, source: { eventId: entry.eventId, queuedMessageIds } }
+      return { details: { reason, instruction }, source: { eventId: entry.eventId, queuedMessageIds, requestId } }
     }
   }
 }

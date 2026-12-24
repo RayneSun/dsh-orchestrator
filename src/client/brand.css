@@ -1,0 +1,25 @@
+/* 合流。单色版跟随按钮、头像和模式标签的前景色。 */
+:root { --dsho-mark: url(../../assets/lead-mark.svg) }
+.dsho-mark,
+[data-agent-preset-id="may-orchestrator-lead"] > button[aria-pressed] > :first-child span[title]::before,
+.dsho-preset[data-lead="true"] svg[data-icon="dsw-icon-agent-preset-outline-regular"] {
+  background-color: currentColor;
+  mask: var(--dsho-mark) center / contain no-repeat;
+}
+.dsho-mark { display: inline-block; flex: none; width: 18px; height: 18px }
+[data-agent-preset-id="may-orchestrator-lead"] > button[aria-pressed] > :first-child span[title]::before {
+  content: ""; display: inline-block; width: 1em; height: 1em; margin-inline-end: 6px;
+  vertical-align: -.13em; color: light-dark(#245bff, #9bbdff);
+}
+.dsho-preset { display: contents }
+.dsho-preset[data-lead="true"] svg[data-icon="dsw-icon-agent-preset-outline-regular"] > * {
+  visibility: hidden;
+}
+
+/* DSH 内置配置项没有图标槽，仅替换司南设置卡片与详情的默认图。 */
+:is([data-plugin-item="@cmjt/dsh-orchestrator/settings"] > div:first-child,
+    [data-plugin-item-detail="@cmjt/dsh-orchestrator/settings"] > [data-window-drag] > div)
+  > span[aria-hidden="true"]:first-child {
+  background: url(../../assets/icon.svg) center / 36px 36px no-repeat;
+  & > * { display: none }
+}

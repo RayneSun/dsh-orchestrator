@@ -1,136 +1,90 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-
-import type { OrchestratorClient, SnapshotRequest } from '../remote.ts'
-import type { BoardInteractionClient } from './interaction.ts'
+import { NAVI_NAME } from '../identity.ts'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { OrchestratorClient } from '../remote.ts'
+import type { ScheduleSnapshot } from '../types.ts'
+import { questionClient, type BoardInteractionClient } from './interaction.ts'
 import { ScheduleList } from './schedule-list.tsx'
-import { TaskBox, TagChip, ModelCredit, taskStatusLabels, shortTime, durationText } from './task-box.tsx'
 import { SchedulePane } from './schedule-pane.tsx'
-import { sortSchedules } from './schedule-ordering.ts'
-import { activeTaskStatuses } from '../types.ts'
-import { BOARD_REVEAL_EVENT, isDispatchedTask, subscribeBoardSnapshot } from './task-attention.ts'
+import { LatestTask, ProgressSummary, TagChip, ModelCredit, taskStatusLabels, shortTime, TaskTime } from './board/latest-task.tsx'
+import { pausedTarget, timeline, type Question, type Conversation } from './board/projection.ts'
+import { ArtifactCard, type Resources } from './board/resources.tsx'
+import { useBoard, type Feed } from './board/use-board.ts'
+import type { BoardView, View } from './navigation.ts'
 
-import type { ConversationRecord, ScheduleSnapshot, Snapshot, TaskSnapshot } from '../types.ts'
-
-interface BoardProps {
-  sessionId?: string
-  useTabInfo?: () => { tab: { navigation?: { params?: unknown }; actions?: { close(): void } } }
-  orchestrator: {
-    snapshot(request: SnapshotRequest): Promise<{ ok: true; value: Snapshot } | { ok: false; error?: { message?: string } }>
-    setScheduleStatus(request: Parameters<OrchestratorClient['setScheduleStatus']>[0]): Promise<{ ok: boolean; error?: { message?: string } }>
-  }
-  remoteEvents: {
-    $on(event: string, listener: () => void): () => void
-    session?: {
-      openWorkspacePath?(request: { path: string; action?: 'reveal' }): Promise<{ ok: boolean; error?: { message?: string } }>
-    }
-  }
-  uiWorkspace: any
+type BoardProps = Feed & {
+  orchestrator: { setScheduleStatus(request: Parameters<OrchestratorClient['setScheduleStatus']>[0]): Promise<{ok: boolean; error?: { message?: string }}> }
+  view: View
+  visible?: boolean
+  state: BoardView
+  enterChild(conv: Conversation): Promise<void>
+  resources: Resources
   interaction: BoardInteractionClient
 }
 
-const convStateLabels: Record<string, string> = {
-  provisioning: '启动中', running: '进行中', idle: '空闲', input_required: '待你操作', paused: '任务暂停', failed: '失败',
+const convStateLabels: Record<string, string> = { provisioning: '启动中', idle: '空闲' }
+type Dialog = { id: number; question: Question; open: boolean }
+
+function useToday() {
+  const [date, setDate] = useState(() => new Date())
+  useEffect(() => {
+    const next = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1)
+    const update = () => setDate(new Date())
+    const timer = setTimeout(update, Math.max(0, +next - Date.now()))
+    document.addEventListener('visibilitychange', update)
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', update) }
+  }, [date])
+  return date
 }
 
-type BoardQuestion = { sessionId: string; requestId: string; title: string }
-type BoardQuestionDialog = { id: number; question: BoardQuestion; open: boolean }
-
-function questionKey({ sessionId, requestId }: BoardQuestion): string {
-  return JSON.stringify([sessionId, requestId])
-}
-
-export function Board({ sessionId: propSessionId, useTabInfo, ...props }: BoardProps): React.ReactElement {
-  const tab = useTabInfo?.().tab
-  const params = tab?.navigation?.params as { sessionId?: unknown } | undefined
-  const sessionId = propSessionId ?? (typeof params?.sessionId === 'string' ? params.sessionId : undefined)
-  return <SessionBoard key={sessionId} sessionId={sessionId} closeTab={tab?.actions?.close} {...props} />
-}
-
-function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorkspace, interaction }: Omit<BoardProps, 'useTabInfo'> & {
-  closeTab?: () => void
-}): React.ReactElement | null {
-  const [snapshot, setSnapshot] = useState<Snapshot | undefined>()
-  const refresh = useRef<() => Promise<void>>(undefined)
-  // 用户手动折叠/展开覆盖默认行为；默认活动子会话展开、结束的折叠。
-  const [collapsedOverride, setCollapsedOverride] = useState<Record<string, boolean>>({})
-  const [error, setError] = useState<string>()
-  // 进行中任务的耗时每秒实时刷新。
-  const [nowMs, setNowMs] = useState(() => Date.now())
-  // 看板/日程双页签：切回看板即清除未读提醒点（lastSeen 记录最近查看时间）。
-  const [tab, setTab] = useState<'board' | 'sched'>('board')
-  const [questionDialog, setQuestionDialog] = useState<BoardQuestionDialog>()
+export function Board(props: BoardProps) {
+  const { state, orchestrator, interaction, resources, enterChild, view, visible = true } = props
+  const { data, error, refresh } = useBoard(props)
+  const today = useToday()
+  const rows = useMemo(() => timeline(data?.rows ?? [], today), [data, today])
+  const [questionDialog, setQuestionDialog] = useState<Dialog>()
   const questionDialogId = useRef(0)
-  const lastSeenAt = useRef(Date.now())
-  const inactive = snapshot !== undefined && !snapshot.tasks.some(isDispatchedTask)
+  const [answered, setAnswered] = useState<Question>()
+  const submission = useRef(0)
+  const clearAnswer = useCallback(() => { submission.current++; setAnswered(undefined) }, [])
+  const question = questionDialog?.question
+  const client = useMemo(() => question && questionClient(interaction.client, question, () => {
+    const id = ++submission.current
+    return () => { if (id === submission.current) setAnswered(question) }
+  }), [interaction.client, question])
+  const [, redraw] = useState(0)
+  const board = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
-    if (inactive) closeTab?.()
-  }, [inactive, closeTab])
-
-  useEffect(() => {
-    const reveal = (event: Event) => {
-      if ((event as CustomEvent<string>).detail !== sessionId) return
-      lastSeenAt.current = Date.now()
-      setTab('board')
+  useLayoutEffect(() => {
+    const el = board.current
+    if (!el || !data || !visible) return
+    el.scrollTop = state.scroll[view]
+    const anchor = view === 'board' && state.anchor
+    if (anchor) {
+      const section = [...el.querySelectorAll<HTMLElement>('[data-conversation]')].find(node => node.dataset.conversation === anchor.id)
+      if (section) el.scrollTop += section.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset
     }
-    window.addEventListener(BOARD_REVEAL_EVENT, reveal)
-    return () => window.removeEventListener(BOARD_REVEAL_EVENT, reveal)
-  }, [sessionId])
+  }, [state, view, visible, !!data])
+
+  function rememberPosition() {
+    const el = board.current
+    if (!el || !data || !el.clientHeight) return
+    state.scroll[view] = el.scrollTop
+    if (view !== 'board') return
+    const top = el.getBoundingClientRect().top
+    const first = [...el.querySelectorAll<HTMLElement>('[data-conversation]')].find(node => node.getBoundingClientRect().bottom > top)
+    state.anchor = first ? { id: first.dataset.conversation!, offset: first.getBoundingClientRect().top - top } : undefined
+  }
 
   useEffect(() => {
-    if (!sessionId) return
-    setSnapshot(undefined)
-    setError(undefined)
-    const feed = subscribeBoardSnapshot(orchestrator, remoteEvents, sessionId, result => {
-      if (result.ok) setSnapshot(result.value)
-      setError(result.ok === true ? undefined : result.error?.message ?? '读取任务看板失败')
-    })
-    refresh.current = feed.refresh
-    const ticker = setInterval(() => setNowMs(Date.now()), 1000)
-    return () => {
-      refresh.current = undefined
-      clearInterval(ticker)
-      feed.dispose()
-    }
-  }, [sessionId, orchestrator, remoteEvents])
-
-  const tasksByConversation = useMemo(() => {
-    const map = new Map<string, TaskSnapshot[]>()
-    for (const task of snapshot?.tasks ?? []) {
-      map.set(task.conversationId, [...(map.get(task.conversationId) ?? []), task])
-    }
-    return map
-  }, [snapshot])
-
-  const questionsByConversation = useMemo(() => {
-    return new Map((snapshot?.conversations ?? []).map(conv => [conv.id, (tasksByConversation.get(conv.id) ?? [])
-      .flatMap(task => task.pendingRequests ?? [])
-      .map(request => ({ ...request, sessionId: conv.childSessionId }))]))
-  }, [snapshot, tasksByConversation])
-
-  useEffect(() => {
-    if (!snapshot) return
+    if (!data) return
     setQuestionDialog(current => {
       if (!current?.open) return current
       const { sessionId, requestId } = current.question
-      for (const questions of questionsByConversation.values()) {
-        if (questions.some(question => question.sessionId === sessionId && question.requestId === requestId)) return current
-      }
-      return { ...current, open: false }
+      return data.rows.some(row => row.pending.some(q => q.sessionId === sessionId && q.requestId === requestId))
+        ? current : { ...current, open: false }
     })
-  }, [questionsByConversation, snapshot])
+  }, [data])
 
-  const schedulesByConversation = useMemo(() => {
-    const map = new Map<string, ScheduleSnapshot[]>()
-    for (const schedule of snapshot?.schedules ?? []) {
-      map.set(schedule.conversationId, [...(map.get(schedule.conversationId) ?? []), schedule])
-    }
-    // 由近及远：会话内日程按 startAt 升序，无时间沉底
-    for (const [key, list] of map) map.set(key, sortSchedules(list))
-    return map
-  }, [snapshot])
-
-  // 制品点击反馈：成功/失败都给 toast，打开失败自动降级为在文件管理器中显示。
   const [toast, setToast] = useState<string>()
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const showToast = useCallback((text: string) => {
@@ -140,31 +94,37 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
   }, [])
   useEffect(() => () => clearTimeout(toastTimer.current), [])
 
-  const openArtifact = useCallback(async (conv: ConversationRecord, artifact: string) => {
-    // 注意：remoteEvents.session 的 getter 本身就可能抛错（cordis inject 可见性），
-    // 必须把整个函数体包进 try，否则点击静默无反馈。
-    try {
-      const opener = remoteEvents.session?.openWorkspacePath
-      if (!opener) { showToast('当前环境不支持打开文件'); return }
-      if (!conv.workspaceDir) { showToast('缺少工作区路径，无法打开'); return }
-      const path = `${conv.workspaceDir.replace(/\/+$/, '')}/${artifact}`
-      const opened = await opener({ path })
-      if (opened?.ok) { showToast(`已打开：${artifact}`); return }
-      const revealed = await opener({ path, action: 'reveal' })
-      showToast(revealed?.ok ? `已在文件管理器中显示：${artifact}` : `打开失败：${opened?.error?.message ?? revealed?.error?.message ?? '未知错误'}`)
-    } catch (err) {
-      showToast(`打开失败：${err instanceof Error ? err.message : String(err)}`)
-    }
-  }, [remoteEvents, showToast])
-
-  const openChildSession = async (childSessionId: string) => {
-    try {
-      await uiWorkspace.openSession(childSessionId)
-    } catch (err) {
-      showToast(`打开子会话失败：${err instanceof Error ? err.message : String(err)}`)
-    }
+  async function openChild(conv: Conversation) {
+    clearAnswer()
+    try { await enterChild(conv) } catch (e) { showToast(e instanceof Error ? e.message : '子会话打开失败') }
   }
 
+  // 提交回执和暂停快照可能乱序到达。离开看板、切到后台或超时后不再自动跳转。
+  useEffect(() => {
+    if (view !== 'board' || !visible) { clearAnswer(); return }
+    document.addEventListener('visibilitychange', clearAnswer)
+    const timer = answered && setTimeout(clearAnswer, 12000)
+    return () => { document.removeEventListener('visibilitychange', clearAnswer); clearTimeout(timer) }
+  }, [answered, view, visible, clearAnswer])
+
+  useEffect(() => {
+    if (!answered || !data || view !== 'board' || !visible || document.hidden) return
+    const target = pausedTarget(data, answered)
+    if (target) void openChild(target)
+  }, [answered, data, view, visible])
+
+  const file = (conv: Conversation | undefined, path: string, label?: string) =>
+    <ArtifactCard key={path} path={path} label={label} run={async action => {
+      if (!conv) return showToast('找不到来源子会话')
+      try {
+        const text = await resources.file(conv, path, action)
+        if (text) showToast(text)
+      } catch (err) { showToast(err instanceof Error ? err.message : '文件操作失败') }
+    }} />
+  const scheduleProps = {
+    renderAttachment: (s: ScheduleSnapshot, path: string, label?: string) => file(data?.conversations.get(s.conversationId), path, label),
+    showToast,
+  }
   // 用户画勾/取消日程：走 RPC 持久化后立刻刷新看板（用户/Worker 双向同步同一张表）。
   const toggleSchedule = useCallback(async (schedule: ScheduleSnapshot) => {
     try {
@@ -177,13 +137,13 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
   }, [orchestrator, showToast])
 
   const { CardDialog, RequestView } = interaction
-  const dialog = questionDialog && <CardDialog
+  const dialog = questionDialog && client && <CardDialog
     key={questionDialog.id}
     title="待你回答"
     open={questionDialog.open}
     onClose={() => setQuestionDialog(current => current?.id === questionDialog.id ? undefined : current)}
   >
-    <RequestView sessionId={questionDialog.question.sessionId} requestId={questionDialog.question.requestId}
+    <RequestView client={client} sessionId={questionDialog.question.sessionId} requestId={questionDialog.question.requestId}
       showReceipt={false}
       onRequestChange={request => {
         if (request?.status === 'pending') return
@@ -191,132 +151,73 @@ function SessionBoard({ sessionId, closeTab, orchestrator, remoteEvents, uiWorks
       }} />
   </CardDialog>
 
-  if (inactive && closeTab) return null
-  const header = <>
-    <p className="dsho-demo-notice" role="note">本页面是demo 看板，仅用于展示能提供的字段。<strong>不建议作为最终的交互页面！</strong></p>
-    <h2 className="dsho-title">任务看板{!error && snapshot?.conversations.length ? ` · ${snapshot.conversations.length} 个子会话` : ''}</h2>
-  </>
-  if (!sessionId || error || !snapshot) {
-    return <div className="dsho-board">
-      {header}
-      {dialog}
-      {error
-        ? <p className="dsho-empty dsho-error" role="alert">{error}</p>
-        : <p className="dsho-empty">{sessionId ? '正在加载任务看板…' : '无法确定主会话 ID。'}</p>}
-    </div>
-  }
-  if (snapshot.conversations.length === 0) {
-    return <div className="dsho-board">
-      {header}
-      {dialog}
-      <div className="dsho-empty">还没有子会话。向主控助理提出需要执行的任务后，这里会显示每个子会话的状态和任务进度。</div>
-    </div>
-  }
-
-  const isSilentConversation = (convId: string): boolean => {
-    const convTasks = tasksByConversation.get(convId) ?? []
-    return convTasks[convTasks.length - 1]?.silent === true
-  }
-
-  // 未读提醒点：停留在日程页时，若有任务晚于最近一次看板查看时间更新则亮起（颜色跟最新任务状态）。
-  const latestTask = [...snapshot.tasks].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0]
-  const hasUnseen = tab === 'sched' && Boolean(latestTask && Date.parse(latestTask.updatedAt) > lastSeenAt.current)
-  const latestStatus = latestTask?.status
-  const notifKind = latestStatus === 'failed' || latestStatus === 'input_required' || latestStatus === 'paused' ? latestStatus : 'running'
-  const switchTab = (next: 'board' | 'sched'): void => {
-    setTab(next)
-    if (next === 'board') lastSeenAt.current = Date.now()
-  }
-
-  return <div className="dsho-board">
-    {header}
+  return <div ref={board} className="dsho-board" onScroll={rememberPosition}>
     {dialog}
-    <div className="dsho-tabs" role="tablist">
-      <button type="button" role="tab" aria-selected={tab === 'board'} className={`dsho-tab${tab === 'board' ? ' on' : ''}`} onClick={() => switchTab('board')}>
-        {hasUnseen && <span className={`dsho-notif dsho-notif-${notifKind}`} />}
-        会话
-      </button>
-      <button type="button" role="tab" aria-selected={tab === 'sched'} className={`dsho-tab${tab === 'sched' ? ' on' : ''}`} onClick={() => switchTab('sched')}>日程</button>
-    </div>
-    {toast && <div className="dsho-toast" role="status">{toast}</div>}
-    {tab === 'sched' && <SchedulePane
-      schedules={snapshot.schedules}
-      onToggle={toggleSchedule}
-      onOpenAttachment={(schedule, path) => {
-        const conv = snapshot.conversations.find(item => item.id === schedule.conversationId)
-        if (conv) void openArtifact(conv, path)
-        else showToast('找不到来源子会话，无法打开附件')
-      }}
-      showToast={showToast}
-    />}
-    {tab === 'board' && snapshot.conversations.map(conv => {
-      const tasks = tasksByConversation.get(conv.id) ?? []
-      const latest = tasks[tasks.length - 1]
-      const silentConv = isSilentConversation(conv.id)
-      const active = conv.state === 'running' || conv.state === 'provisioning' || conv.state === 'input_required'
-        || tasks.some(task => (activeTaskStatuses as readonly string[]).includes(task.status))
-      // 会话头徽标跟随最新一轮任务；无任务时回退会话状态。
-      const headState = latest ? latest.status : conv.state
-      const paused = latest?.status === 'paused'
-      const collapsed = collapsedOverride[conv.id] ?? !(active || paused)
-      const toggle = (): void => setCollapsedOverride(prev => ({ ...prev, [conv.id]: !collapsed }))
-      const questions = questionsByConversation.get(conv.id) ?? []
-      const awaitingInput = questions.length > 0
-      const convSchedules = schedulesByConversation.get(conv.id) ?? []
-      return <section
-        className={`dsho-conv${active && !awaitingInput && !paused ? ' dsho-conv-active' : ''}${collapsed ? ' dsho-conv-collapsed' : ''}${awaitingInput ? ' dsho-conv-attention' : ''}${paused ? ' dsho-conv-paused' : ''}`}
-        key={conv.id}
-      >
-        <header
-          className="dsho-convHead"
-          role="button"
-          tabIndex={0}
-          aria-expanded={!collapsed}
-          onClick={toggle}
-          onKeyDown={event => { if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); toggle() } }}
-        >
-          <span className="dsho-chevron" aria-hidden />
-          {silentConv && <TagChip kind="silent" title="静默工作流：终态不会通知主会话" />}
-          {conv.hasActiveSchedule && <TagChip kind="scheduled" title="本会话有活动定时任务，到点在子会话触发" />}
-          <span className="dsho-convTitle" title={conv.title}>{conv.title}</span>
-          <span className={`dsho-badge dsho-badge-${headState}`}>{taskStatusLabels[headState] ?? convStateLabels[headState] ?? headState}</span>
-          {!paused && <button className="dsho-open" type="button" onClick={event => {
-            event.stopPropagation()
-            void openChildSession(conv.childSessionId)
-          }}>打开子会话</button>}
-        </header>
-        {paused && <div className="dsho-pause">
-          <b>{latest.pause?.reason || '等待你处理'}</b>
-          <p>{latest.pause?.instruction || '在原会话中处理，发送消息后将继续。'}</p>
-          <button type="button" onClick={() => void openChildSession(conv.childSessionId)}>
-            打开子会话 <span aria-hidden>↗</span>
-          </button>
-        </div>}
-        {latest?.status === 'running' && latest.lastResumedAt && <p className="dsho-resumed">
-          已从历史会话恢复 <time dateTime={latest.lastResumedAt}>{shortTime(latest.lastResumedAt)}</time>
-        </p>}
-        {/* 折叠态也恒显：问题卡 + 用户待办（会话头之下、任务区之外） */}
-        {questions.map(question => <button key={questionKey(question)} type="button"
-          className="dsho-ask dsho-askEntry" onClick={() => {
-            const id = ++questionDialogId.current
-            setQuestionDialog(current => current ?? { id, question, open: true })
-          }}>
-          <span className="dsho-askIcon" aria-hidden>?</span>
-          <span><b>待你回答</b><small title={question.title}>{question.title}</small></span>
-          <span>打开</span>
-        </button>)}
-        {convSchedules.length > 0 && <ScheduleList schedules={convSchedules} onToggle={toggleSchedule} showToast={showToast} onOpenAttachment={(_schedule, path) => void openArtifact(conv, path)} />}
-        {collapsed && latest && <div className="dsho-collapsedTime">
-          <span>最新任务 · 创建 {shortTime(latest.createdAt)}{(() => { const d = durationText(latest, nowMs); return d ? ` · ${d}` : '' })()}</span>
-          <ModelCredit task={latest} />
-        </div>}
-        <div className="dsho-body"><div>
-          <div className="dsho-bodyInner">
-            {conv.workspaceName && <div className="dsho-meta">工作区：{conv.workspaceName}</div>}
-            <TaskBox conv={conv} tasks={tasks} nowMs={nowMs} onOpenArtifact={openArtifact} interaction={interaction} />
-          </div>
-        </div></div>
-      </section>
+    {error && <p role="alert" className="dsho-error">{error} <button type="button" onClick={() => void refresh.current?.()}>重试</button></p>}
+    {!error && !data && <p className="dsho-empty">正在加载…</p>}
+    {data && view === 'sched' && <SchedulePane dates={state} schedules={data.schedules} onToggle={toggleSchedule} {...scheduleProps} />}
+    {data && view === 'board' && !rows.length && <p className="dsho-empty">还没有子会话。向{NAVI_NAME}提出任务后，可以在这里查看进度。</p>}
+    {view === 'board' && rows.map(({ conv, latest, pending, status, items, heading, count, period }) => {
+      const active = status === 'running' || status === 'queued' || status === 'provisioning'
+      const paused = status === 'paused'
+      const attention = status === 'input_required'
+      const summaryOnly = active && !latest?.progressSteps.length && !latest?.questions?.length
+      const collapsed = summaryOnly || (state.collapsed.get(conv.id) ?? !(paused || attention))
+      const toggle = () => { state.collapsed.set(conv.id, !collapsed); redraw(n => n + 1) }
+      return <React.Fragment key={conv.id}>
+        {heading && <h3 className="dsho-period">{heading} <span>{count}</span></h3>}
+        <section data-conversation={conv.id} className={['dsho-conv', collapsed && 'dsho-conv-collapsed',
+          active && 'dsho-conv-active', paused && 'dsho-conv-paused', attention && 'dsho-conv-attention'].filter(Boolean).join(' ')}>
+          <header className="dsho-convHead">
+            <button type="button" className="dsho-toggle" disabled={summaryOnly}
+              aria-expanded={summaryOnly ? undefined : !collapsed} onClick={toggle}>
+              {!summaryOnly && <span className="dsho-chevron" aria-hidden />}
+              <span className="dsho-convTitle" title={conv.title}>{conv.title}</span>
+              {latest?.silent && <TagChip kind="silent" title={`静默，任务结束时不通知${NAVI_NAME}`} />}
+              {conv.hasActiveSchedule && <TagChip kind="scheduled" title="定时任务已启用" />}
+              <span className={'dsho-badge dsho-badge-' + status}>{taskStatusLabels[status] ?? convStateLabels[status]}</span>
+            </button>
+            <button type="button" className="dsho-open" onClick={() => void openChild(conv)}>打开子会话</button>
+          </header>
+          {active && latest && <ProgressSummary task={latest} />}
+          {paused && <div className="dsho-pause">
+            <b>{latest?.pause?.reason || '等待你处理'}</b>
+            <p>{latest?.pause?.instruction || '在原会话中处理，发送消息后将继续。'}</p>
+          </div>}
+          {/* 折叠态也恒显：问题卡 + 用户待办（会话头之下、任务区之外） */}
+          {pending.map(question => <button key={question.requestId} type="button"
+            className="dsho-ask dsho-askEntry" onClick={() => {
+              clearAnswer()
+              const id = ++questionDialogId.current
+              setQuestionDialog(current => current ?? { id, question, open: true })
+            }}>
+            <span className="dsho-askIcon" aria-hidden>?</span>
+            <span><b>待你回答</b><small title={question.title}>{question.title}</small></span>
+            <span>打开</span>
+          </button>)}
+
+          {!!items.length && <ScheduleList schedules={items} onToggle={toggleSchedule} {...scheduleProps} />}
+          {!collapsed && (latest ? <LatestTask key={latest.id} task={latest} interaction={interaction}
+            file={path => file(conv, path)} display={() => {
+              try { resources.display(conv, latest) } catch { showToast('卡片暂时无法打开，请在子会话中查看') }
+            }} /> : <p className="dsho-empty">尚无任务详情 <button type="button" onClick={() => void refresh.current?.()}>刷新</button></p>)}
+          <footer className="dsho-taskFoot">
+            {period && <span>{period}</span>}
+            {latest ? <>
+              <div className="dsho-times">
+                <span>最新任务</span>
+                <time dateTime={latest.createdAt}>创建 {shortTime(latest.createdAt)}</time>
+                <time dateTime={latest.updatedAt} title={shortTime(latest.updatedAt)}>更新 {shortTime(latest.updatedAt).slice(-5)}</time>
+                {latest.status === 'running' && latest.lastResumedAt
+                  ? <time dateTime={latest.lastResumedAt} title={shortTime(latest.lastResumedAt)}>已恢复</time>
+                  : <TaskTime task={latest} />}
+              </div>
+              <ModelCredit task={latest} />
+            </> : <time dateTime={conv.updatedAt}>更新 {shortTime(conv.updatedAt)}</time>}
+          </footer>
+        </section>
+      </React.Fragment>
     })}
+    {toast && <div className="dsho-toast" role="status">{toast}</div>}
   </div>
 }

@@ -1,0 +1,50 @@
+/* 原生耗时行上部是 24px 行框，底部留给分隔线。窄栏只收回图标的外伸量。 */
+.dsho-turn {
+  display: flex; position: relative; align-items: flex-start;
+  --dsho-offset: calc((var(--dsh-content-font-delta, 0px) - 6px) / 2);
+}
+.dsho-turn > [data-turn-process] { flex: 1; border-bottom-color: transparent }
+.dsho-turn > [data-turn-process]:has(+ .dsho-source) { flex: 0 1 max-content; margin-inline-end: 14px }
+.dsho-turn:has(> [data-turn-process])::after {
+  content: ""; position: absolute; inset: auto 0 0; border-bottom: .5px solid var(--dsw-alias-border-l2);
+  pointer-events: none;
+}
+.dsho-avatar {
+  margin-inline: clamp(-54px, 50% - 50cqw + 8px, 0px) 24px;
+  margin-block: var(--dsho-offset) -3px;
+  display: grid; place-items: center; flex: none; width: 30px; height: 30px;
+  border-radius: 50%; corner-shape: round; color: light-dark(#245bff,#9bbdff); background: light-dark(#e9f0ff,#233659);
+}
+/* 运行中原生耗时按钮尚未挂载。头像与首行内容共用一行，保留来源和完成态的独立行。 */
+[data-chat-flow-kind="turn-process"]:has(.dsho-avatar:only-child) {
+  & .dsho-turn { height: 0 }
+  & + :is([data-chat-running], [data-chat-group-key], [data-chat-flow-kind]) {
+    --dsh-chat-flow-gap: 0px !important;
+    margin-inline-start: clamp(0px, 50% - 50cqw + 48px, 40px);
+  }
+  /* 原生运行提示内含 4px 顶距，行高比耗时文字多 4px。 */
+  & + [data-chat-running] {
+    --dsh-chat-flow-gap: -6px !important;
+    transition: none !important;
+    & > span[aria-hidden="true"] { visibility: hidden }
+  }
+}
+.dsho-avatar + .dsho-source { margin-inline-start: -14px }
+.dsho-source {
+  margin-block: var(--dsho-offset) -3px;
+  flex: none; max-width: 45%;
+  display: inline-flex; align-items: center; gap: 7px; min-width: 0;
+  height: 30px; padding: 0 8px; border: 0; border-inline-start: 3px solid #75a2e8;
+  border-radius: 3px 6px 6px 3px; background: light-dark(#f0f5fe,#213453);
+  color: light-dark(#2b5899,#b2d1ff); font: inherit; font-size: 14px; font-weight: 500; cursor: pointer;
+}
+.dsho-source:hover { background: light-dark(#e5eeff,#304875) }
+.dsho-source span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.dsho-source svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round }
+
+.dsho-download {
+  display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: none;
+  border-radius: 6px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;
+}
+.dsho-download:hover { color: light-dark(#1557b0,#accbff); background: var(--dsw-alias-interactive-bg-hover) }
+.dsho-download:disabled { opacity: .5 }

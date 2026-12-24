@@ -100,6 +100,7 @@ describe('todoStatusSection 投递附言', () => {
 
 describe('prompt 编排约定', () => {
   it('Lead 固定提示词保留路由规则，能力和上报协议由各自的运行时上下文提供', () => {
+    expect(LEAD_PROMPT).toContain('名称由产品固定')
     expect(LEAD_PROMPT).not.toMatch(/制作 PPT|DSH-UI 可视化|ECharts|数学函数图像|记忆管理/)
     expect(LEAD_PROMPT).toContain('需要进一步执行的任务交给具备相应能力的 Worker')
     expect(LEAD_PROMPT).toContain('按「Worker 能做什么」选择通用或专用预设')

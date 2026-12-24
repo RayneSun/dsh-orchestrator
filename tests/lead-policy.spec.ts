@@ -104,13 +104,14 @@ describe('Lead roster 动态任务信息', () => {
       header: '查机构',
       progressNote: '已查到 2 家',
     }
+    const conversations = new Map([[conversation.id, conversation], ['other', { ...conversation, parentSessionId: 'another-lead', title: '不属于该 Lead' }]])
     const service = Object.create(OrchestratorService.prototype)
     Object.assign(service, {
-      conversations: () => new Map([[conversation.id, conversation], ['other', { ...conversation, parentSessionId: 'another-lead', title: '不属于该 Lead' }]]),
+      conversations: () => conversations,
       taskById: (id: string) => id === task.id ? task : undefined,
       schedulesOf: () => [],
     })
-    return { conversation, task, render: () => service.renderRoster('lead') }
+    return { conversation, conversations, task, render: () => service.renderRoster('lead') }
   }
 
   it('进行中展示需求与最新进展，每次渲染重新读取任务记录', () => {
@@ -127,6 +128,20 @@ describe('Lead roster 动态任务信息', () => {
     const refreshed = render()
     expect(refreshed).toContain('进展：已查3家 — 正在核对周末号源')
     expect(refreshed).not.toContain('查机构 — 已查到 2 家')
+  })
+
+  it('按会话和当前任务的最近更新时间倒序排列', () => {
+    const { conversation, conversations, task, render } = fixture()
+    conversation.createdAt = conversation.updatedAt = '2026-11-01T00:00:00.000Z'
+    task.updatedAt = '2026-11-02T00:00:00.000Z'
+    const later = createConversation({ id: 'later', childSessionId: 'other-worker', parentSessionId: 'lead', title: '续签合同' })
+    later.createdAt = later.updatedAt = '2026-11-03T00:00:00.000Z'
+    conversations.set(later.id, later)
+
+    expect(render().split('\n')[1]).toMatch(/^- later /)
+
+    task.updatedAt = '2026-11-04T00:00:00.000Z'
+    expect(render().split('\n')[1]).toMatch(/^- conv /)
   })
 
   it('完成和失败分别展示最近结果与错误', () => {

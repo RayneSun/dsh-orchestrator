@@ -4,6 +4,10 @@ import { snapshotResultSchema } from './types.ts'
 import { capabilityModuleSchema, capabilityToolName, moduleRoles } from './workers/modules.ts'
 export { snapshotResultSchema } from './types.ts'
 
+const openLeadRequestSchema = z.strictObject({ workspaceId: z.string().min(1).optional() })
+const openLeadResultSchema = z.strictObject({ sessionId: z.string().min(1) })
+export type OpenLeadRequest = z.input<typeof openLeadRequestSchema>
+
 export const snapshotRequestSchema = z.object({
   parentSessionId: z.string().min(1),
 }).strict()
@@ -38,6 +42,7 @@ export type CapabilityCatalogRequest = z.input<typeof capabilityCatalogRequestSc
 export type CapabilityCatalog = z.output<typeof capabilityCatalogSchema>
 
 export interface OrchestratorClient {
+  openLead(request: OpenLeadRequest): Promise<z.infer<typeof openLeadResultSchema>>
   snapshot(request: SnapshotRequest): Promise<Snapshot>
   setScheduleStatus(request: SetScheduleStatusRequest): Promise<z.infer<typeof setScheduleStatusResultSchema>>
   checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult>
@@ -76,6 +81,7 @@ function buildDescriptor<Method extends string>(id: string, method: Method, requ
 export const TYPERT_REMOTE = {
   package: PACKAGE,
   descriptors: [
+    buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/openLead', 'openLead', 'OpenLeadRequest', openLeadRequestSchema, openLeadResultSchema),
     buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/snapshot', 'snapshot', 'SnapshotRequest', snapshotRequestSchema, snapshotResultSchema),
     buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/setScheduleStatus', 'setScheduleStatus', 'SetScheduleStatusRequest', setScheduleStatusRequestSchema, setScheduleStatusResultSchema),
     buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/checkWorkerTools', 'checkWorkerTools', 'CheckWorkerToolsRequest', checkWorkerToolsRequestSchema, checkWorkerToolsResultSchema),

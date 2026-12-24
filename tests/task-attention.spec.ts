@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import { BOARD_KIND, subscribeBoardSnapshot, watchTaskBoard } from '../src/client/task-attention.ts'
-import type { TaskSnapshot, TaskStatus } from '../src/types.ts'
+import { createConversation, type TaskSnapshot, type TaskStatus } from '../src/types.ts'
 
 function task(status: TaskStatus, requests = status === 'input_required' ? ['req-1'] : [], id = 'task-1'): TaskSnapshot {
   return {
-    id, status,
+    id, status, parentSessionId: 'session-lead', conversationId: 'work',
     startedAt: status === 'queued' || status === 'failed' ? undefined : '2026-12-11T10:00:00Z',
     pendingRequests: requests.map(requestId => ({ requestId, title: '待答' })),
   } as TaskSnapshot
@@ -14,22 +14,31 @@ function ok(tasks: TaskSnapshot[]) {
   return { ok: true as const, value: { tasks, conversations: [], schedules: [] } }
 }
 
+function view(tasks: TaskSnapshot[]) {
+  const activeTaskId = tasks.at(-1)?.id
+  return { ok: true as const, value: {
+    tasks, schedules: [], conversations: activeTaskId ? [{
+      ...createConversation({ id: 'work', childSessionId: 'worker', parentSessionId: 'session-lead', title: '工作' }),
+      activeTaskId, hasActiveSchedule: false,
+    }] : [],
+  } }
+}
+
 async function flush(): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, 0))
 }
 
 function createHarness(options?: { expanded?: boolean, activeKind?: string, initial: TaskSnapshot[] }) {
-  const snapshot = vi.fn().mockResolvedValueOnce(ok(options?.initial ?? []))
+  const snapshot = vi.fn().mockResolvedValueOnce(view(options?.initial ?? []))
   let listener: (() => void) | undefined
   const disposeEvent = vi.fn()
   const sidebarRight = {
     mounted: { getSnapshot: vi.fn(() => 'session-lead') },
-    active: vi.fn(() => ({ kind: options?.activeKind ?? BOARD_KIND })),
+    active: vi.fn(() => options?.activeKind ? { kind: options.activeKind } : undefined),
     isExpanded: vi.fn(() => options?.expanded ?? false),
     openTab: vi.fn(),
   }
-  const onActivation = vi.fn()
-  const onDispatch = vi.fn()
+  const onUpdate = vi.fn()
   const stop = watchTaskBoard({
     sessionId: 'session-lead',
     orchestrator: { snapshot },
@@ -40,14 +49,13 @@ function createHarness(options?: { expanded?: boolean, activeKind?: string, init
       }),
     },
     sidebarRight,
-    onActivation,
-    onDispatch,
+    canReveal: () => true,
+    onUpdate,
   })
   return {
     snapshot,
     sidebarRight,
-    onActivation,
-    onDispatch,
+    onUpdate,
     disposeEvent,
     stop,
     async emit() {
@@ -90,29 +98,26 @@ describe('任务看板提醒', () => {
     expect(unsubscribe).toHaveBeenCalledTimes(2)
   })
 
-  it('成功派发激活入口，每轮新任务都会展开，排队和启动失败不会触发', async () => {
+  it('空闲时每轮新派发唤起看板，排队和启动失败不会触发', async () => {
     const harness = createHarness()
     try {
       const first = task('running')
       const second = task('completed', [], 'task-2')
       harness.snapshot
-        .mockResolvedValueOnce(ok([task('queued')]))
-        .mockResolvedValueOnce(ok([task('failed')]))
-        .mockResolvedValueOnce(ok([first]))
-        .mockResolvedValueOnce(ok([first, second]))
-        .mockResolvedValueOnce(ok([first, second]))
+        .mockResolvedValueOnce(view([task('queued')]))
+        .mockResolvedValueOnce(view([task('failed')]))
+        .mockResolvedValueOnce(view([first]))
+        .mockResolvedValueOnce(view([first, second]))
+        .mockResolvedValueOnce(view([first, second]))
       await flush()
-      expect(harness.onActivation).toHaveBeenLastCalledWith(false)
       await harness.emit()
       await harness.emit()
-      expect(harness.onActivation).toHaveBeenLastCalledWith(false)
-      expect(harness.onDispatch).not.toHaveBeenCalled()
+      expect(harness.sidebarRight.openTab).not.toHaveBeenCalled()
       await harness.emit()
-      expect(harness.onActivation).toHaveBeenLastCalledWith(true)
-      expect(harness.onDispatch).toHaveBeenCalledOnce()
+      expect(harness.sidebarRight.openTab).toHaveBeenCalledOnce()
       await harness.emit()
       await harness.emit()
-      expect(harness.onDispatch).toHaveBeenCalledTimes(2)
+      expect(harness.sidebarRight.openTab).toHaveBeenCalledTimes(2)
     } finally { harness.stop() }
   })
 
@@ -120,11 +125,9 @@ describe('任务看板提醒', () => {
     const harness = createHarness()
     try {
       harness.sidebarRight.mounted.getSnapshot.mockReturnValue('session-other')
-      harness.snapshot.mockResolvedValueOnce(ok([task('input_required')]))
+      harness.snapshot.mockResolvedValueOnce(view([task('input_required')]))
       await flush()
       await harness.emit()
-      expect(harness.onActivation).toHaveBeenLastCalledWith(true)
-      expect(harness.onDispatch).not.toHaveBeenCalled()
       expect(harness.sidebarRight.openTab).not.toHaveBeenCalled()
     } finally { harness.stop() }
   })
@@ -132,12 +135,10 @@ describe('任务看板提醒', () => {
   it('任务新进入待操作时自动展开，重复快照不重复打开', async () => {
     const harness = createHarness({ initial: [task('running')] })
     harness.snapshot
-      .mockResolvedValueOnce(ok([task('input_required')]))
-      .mockResolvedValueOnce(ok([task('input_required')]))
+      .mockResolvedValueOnce(view([task('input_required')]))
+      .mockResolvedValueOnce(view([task('input_required')]))
     await flush()
     expect(harness.sidebarRight.openTab).not.toHaveBeenCalled()
-    expect(harness.onActivation).toHaveBeenLastCalledWith(true)
-    expect(harness.onDispatch).not.toHaveBeenCalled()
 
     await harness.emit()
     expect(harness.sidebarRight.openTab).toHaveBeenCalledOnce()
@@ -155,21 +156,20 @@ describe('任务看板提醒', () => {
     const harness = createHarness({ initial: [task('running')] })
     const paused = { ...task('paused'), pause: { reason: '等待处理', instruction: '去原会话', pausedAt: '2026-12-18T06:32:00Z' } }
     try {
-      harness.snapshot.mockResolvedValueOnce(ok([paused])).mockResolvedValueOnce(ok([paused]))
-        .mockResolvedValueOnce(ok([task('running')]))
+      harness.snapshot.mockResolvedValueOnce(view([paused])).mockResolvedValueOnce(view([paused]))
+        .mockResolvedValueOnce(view([task('running')]))
       await flush()
       await harness.emit()
       await harness.emit()
       await harness.emit()
       expect(harness.sidebarRight.openTab).toHaveBeenCalledOnce()
-      expect(harness.onDispatch).not.toHaveBeenCalled()
     } finally { harness.stop() }
   })
 
   it('看板已经展开且位于当前页时只保留高亮，不重新聚焦', async () => {
     const harness = createHarness({ expanded: true, initial: [task('running')] })
     harness.snapshot
-      .mockResolvedValueOnce(ok([task('input_required')]))
+      .mockResolvedValueOnce(view([task('input_required')]))
     await flush()
     await harness.emit()
 
@@ -177,31 +177,47 @@ describe('任务看板提醒', () => {
     harness.stop()
   })
 
-  it('首次加载已有待操作不弹出，离开后再进入可再次提醒', async () => {
+  it('首次加载已有待操作不弹出，新增待操作提醒不抢文件焦点', async () => {
     const harness = createHarness({ expanded: true, activeKind: 'files', initial: [task('input_required')] })
     harness.snapshot
-      .mockResolvedValueOnce(ok([task('running')]))
-      .mockResolvedValueOnce(ok([task('input_required')]))
+      .mockResolvedValueOnce(view([task('running')]))
+      .mockResolvedValueOnce(view([task('input_required')]))
     await flush()
     expect(harness.sidebarRight.openTab).not.toHaveBeenCalled()
 
     await harness.emit()
     expect(harness.sidebarRight.openTab).not.toHaveBeenCalled()
     await harness.emit()
-    expect(harness.sidebarRight.openTab).toHaveBeenCalledOnce()
+    expect(harness.sidebarRight.openTab).not.toHaveBeenCalled()
+    expect(harness.onUpdate).toHaveBeenCalledTimes(2)
     harness.stop()
   })
 
   it('任务仍待答时，新增一个 Core 请求也会唤醒看板', async () => {
     const harness = createHarness({ initial: [task('input_required', ['req-1'])] })
     harness.snapshot
-      .mockResolvedValueOnce(ok([task('input_required', ['req-1', 'req-2'])]))
-      .mockResolvedValueOnce(ok([task('input_required', ['req-2'])]))
+      .mockResolvedValueOnce(view([task('input_required', ['req-1', 'req-2'])]))
+      .mockResolvedValueOnce(view([task('input_required', ['req-2'])]))
     await flush()
     await harness.emit()
     expect(harness.sidebarRight.openTab).toHaveBeenCalledOnce()
     await harness.emit()
     expect(harness.sidebarRight.openTab).toHaveBeenCalledOnce()
     harness.stop()
+  })
+
+  it('历史待答不唤醒看板，当前任务进入待答时唤醒', async () => {
+    const current = task('running', [], 'current')
+    const harness = createHarness({ initial: [task('running'), current] })
+    const historical = task('input_required', ['old'])
+    harness.snapshot.mockResolvedValueOnce(view([historical, current]))
+      .mockResolvedValueOnce(view([historical, task('input_required', ['new'], current.id)]))
+    try {
+      await flush()
+      await harness.emit()
+      expect(harness.sidebarRight.openTab).not.toHaveBeenCalled()
+      await harness.emit()
+      expect(harness.sidebarRight.openTab).toHaveBeenCalledOnce()
+    } finally { harness.stop() }
   })
 })

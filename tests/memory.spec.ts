@@ -1,7 +1,8 @@
 import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
 import { afterEach, describe, expect, it } from 'vitest'
 import { memoryContext } from '../src/memory/context.ts'
 import { installMemoryHistory } from '../src/memory/history.ts'
@@ -12,6 +13,7 @@ import { isPathInWritableDirectory } from '../src/memory/runtime.ts'
 import { HippocampusSkills } from '../src/memory/skills.ts'
 import { MemoryStore } from '../src/memory/store.ts'
 import { createMemoryReadTool } from '../src/memory/tools.ts'
+import { LEAD_PRESET } from '../src/workers/catalog.ts'
 import { agentSurface } from './helpers/agent-surface.ts'
 
 const fixtures: string[] = []
@@ -115,6 +117,29 @@ describe('Markdown memory', () => {
     expect(tool.name).toBe('hippocampus_read')
     expect(tool.presentCall?.({})).toMatchObject({ title: '正在回忆' })
   })
+})
+
+it.each([false, true])('已缓存的旧主控身份会撤下，记忆开启状态为 %s', async enabled => {
+  const f = await agentSurface()
+  const stop = installMemoryHistory(f.ctx, () => enabled ? LEAD_PRESET : undefined, () => '/memory')
+  try {
+    const session = await f.createSession('lead-persona-history')
+    Object.assign(f.agent, { session })
+    const prompt = '你是用户的主控助理。' + (enabled ? '\n- 记忆查询和维护：旧说明' : '')
+    session.append('system/message', { turn: 1, step: 1, message: createMessage({
+      role: 'system', content: [{ type: 'text', text: prompt }],
+      source: { kind: 'system-prompt', sections: [{ name: PERSONA_PREFIX_SECTION, order: 0, state: 'active', contentIndex: 0 }] },
+    }) }, { surfaceOp: 'append' })
+    const decision = await f.agent.ctx.waterfall('agent/pre-step', {
+      agent: f.agent, turn: 2, step: 1, signal: AbortSignal.timeout(5000), messages: [],
+      modelSelection: { provider: 'test', model: 'test' },
+    }, async () => ({ kind: 'enter' as const, messages: [] }))
+    expect(decision).toHaveProperty('startsRequestSeries', true)
+    expect(JSON.stringify(session.deriveMessages())).not.toContain('你是用户的主控助理')
+  } finally {
+    stop()
+    await f.dispose()
+  }
 })
 
 it('Standard 旧会话升级或关闭记忆时撤下旧插件的快照并保留工作目录', async () => {

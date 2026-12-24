@@ -54,10 +54,10 @@ function schedule(patch: Partial<ScheduleSnapshot> = {}): ScheduleSnapshot {
   }
 }
 
-const callbacks = { onToggle() {}, onOpenAttachment() {}, showToast() {} }
+const callbacks = { onToggle() {}, dates: {}, renderAttachment() { return null }, showToast() {} }
 function pane(schedules: ScheduleSnapshot[]) {
   hooks.cursor = 0
-  return nodes(SchedulePane({ schedules, ...callbacks }))
+  return nodes(SchedulePane({ schedules, ...callbacks, dates: {} }))
 }
 function calendarProps(tree: React.ReactElement<any>[]) {
   return tree.find(node => node.type === FullCalendar)!.props

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { NAVI_NAME } from './identity.ts'
 import type { ConversationRecord, ScheduleRecord, TaskRecord } from './types.ts'
 import type { WorkerDefinition } from './workers/catalog.ts'
 
@@ -46,7 +47,7 @@ export const WORKER_PROMPT = readPrompt('worker')
 
 /** 保留派发需求原文，追加宿主的上报提示。 */
 export function workerPrompt(task: TaskRecord): string {
-  return `# 任务\n${task.prompt}\n\n本次任务由主控分发，你需要积极使用 \`task_*\` 工具汇报进度及最终结果。`
+  return `# 任务\n${task.prompt}\n\n本次任务由${NAVI_NAME}分发，你需要积极使用 \`task_*\` 工具汇报进度及最终结果。`
 }
 
 /** 日程时间窗 → 简短中文标签（投递附言/上报回执共用）：结束 X / X 起 / X → Y，日期粒度 M-D。 */
@@ -75,7 +76,7 @@ export function deliveryNotice(
   schedules: Array<Pick<ScheduleRecord, 'id' | 'title' | 'status' | 'priority' | 'startAt' | 'endAt' | 'remark' | 'completedBy' | 'links' | 'attachments' | 'contacts'>> = [],
 ): string {
   const workspaceName = conv?.workspaceName
-  const base = `Orchestrator 后台任务结束：\n- conversationId: ${task.conversationId}\n- 状态：${task.status}\n- 主题：${task.subject}`
+  const base = `${NAVI_NAME}后台任务结束：\n- conversationId: ${task.conversationId}\n- 状态：${task.status}\n- 主题：${task.subject}`
   if (task.status === 'completed') {
     const result = task.result ?? ''
     const artifacts = task.artifacts?.length

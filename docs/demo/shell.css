@@ -1,9 +1,13 @@
 /* The demo shell supplies the space normally provided by DSH Web. Feature CSS is imported from production. */
 :root{color-scheme:light}
 body{margin:0;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}
-.demo-page{max-width:1200px;margin:auto;padding:24px}
-.demo-header,.demo-session-header,.demo-actions,.demo-controls{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.demo-page{max-width:1448px;margin:auto;padding:24px}
+.demo-header,.demo-session-header,.demo-session-title,.demo-actions,.demo-controls{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .demo-header{margin-bottom:16px}
+.demo-brand{display:flex;align-items:center;gap:10px}
+.demo-brand::before{content:"";width:36px;height:36px;background:url(../../assets/icon.svg) center/contain no-repeat}
+.demo-lead-reply{display:flex;align-items:flex-start;gap:14px;line-height:26px}
+.demo-lead-reply .dsho-avatar{margin:-2px 0}
 .demo-header h1,.demo-session-header h2,.demo-panel>h2{margin:0;font-size:16px;font-weight:650}
 .demo-header small,.demo-actions small,.demo-input>span{font-size:12px;color:var(--dsw-alias-label-secondary)}
 .demo-controls{justify-content:flex-end;flex-wrap:wrap}
@@ -12,12 +16,14 @@ body{margin:0;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label
 .demo-primary{background:var(--dsw-alias-brand-primary);color:#fff}
 .demo-workspace{border:1px solid var(--dsw-alias-border-l4);border-radius:14px;overflow:hidden;background:var(--dsw-alias-bg-base)}
 .demo-session-header{padding:15px 20px;border-bottom:1px solid var(--dsw-alias-border-l4)}
-.demo-stage{display:grid;grid-template-columns:minmax(0,1fr) clamp(330px,36%,430px);min-height:640px}
+.demo-stage{display:grid;grid-template-columns:minmax(0,1fr) clamp(330px,48%,584px);min-height:640px}
 .demo-thread{min-width:0;padding:24px;display:flex;flex-direction:column;align-items:flex-start;gap:14px}
 .demo-thread>p{margin:0}
 .demo-message{align-self:flex-end;max-width:88%;padding:10px 14px;border-radius:13px;background:var(--dsw-alias-bg-layer-3);overflow-wrap:anywhere}
 .demo-panel{min-width:0;border-left:1px solid var(--dsw-alias-border-l4)}
 .demo-board{height:640px}
+.demo-preview{padding:16px;max-height:640px;overflow:auto}
+.demo-preview pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .demo-panel.dsh-ppt-outline-pane{padding:14px;min-height:0}
 .demo-composer{width:100%;padding:12px;margin-top:auto;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-2)}
 .demo-input{display:grid;gap:4px;margin:8px 0}

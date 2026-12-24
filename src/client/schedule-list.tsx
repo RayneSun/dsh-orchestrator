@@ -67,10 +67,10 @@ function linkLabel(link: ScheduleSnapshot["links"][number]): string {
 }
 
 /** 日程行列表：看板会话页与日程页共用同一组件（showSource 时多一行「来自 xx」回链）。 */
-export function ScheduleList({ schedules, onToggle, onOpenAttachment, showToast, showSource = false, boxed = true }: {
+export function ScheduleList({ schedules, onToggle, renderAttachment, showToast, showSource = false, boxed = true }: {
   schedules: ReadonlyArray<ScheduleSnapshot>
   onToggle: (schedule: ScheduleSnapshot) => void
-  onOpenAttachment: (schedule: ScheduleSnapshot, path: string) => void
+  renderAttachment: (schedule: ScheduleSnapshot, path: string, label?: string) => React.ReactNode
   showToast: (text: string) => void
   /** 日程页展示来源回链（conversationTitle）。 */
   showSource?: boolean
@@ -110,8 +110,7 @@ export function ScheduleList({ schedules, onToggle, onOpenAttachment, showToast,
               onClick={event => { event.stopPropagation(); window.open(link.url, '_blank', 'noopener') }}>{linkLabel(link)}</button>)}
           </span></div>}
           {schedule.attachments.length > 0 && <div className="dsho-dRow"><span className="dsho-dIcon">📎</span><span className="dsho-dChips">
-            {schedule.attachments.map(attachment => <button key={attachment.path} type="button" className="dsho-chip dsho-chip-file"
-              title={attachment.path} onClick={event => { event.stopPropagation(); onOpenAttachment(schedule, attachment.path) }}>{attachment.name ?? attachment.path}</button>)}
+            {schedule.attachments.map(attachment => renderAttachment(schedule, attachment.path, attachment.name))}
           </span></div>}
           {schedule.contacts.length > 0 && <div className="dsho-dRow"><span className="dsho-dIcon">👤</span><span className="dsho-dChips">
             {schedule.contacts.map(contact => {

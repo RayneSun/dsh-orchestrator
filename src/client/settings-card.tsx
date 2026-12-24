@@ -1,3 +1,4 @@
+import { NAVI_NAME } from '../identity.ts'
 import React from 'react'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import * as clientStore from '@deepseek-ai/dsh-client-store'
@@ -7,7 +8,7 @@ import { capabilityModulesKey, moduleRoles, type ModuleDocument, type ModuleRole
 import type { CapabilityCatalog } from '../remote.ts'
 
 /**
- * 插件页的主控模式设置，使用 SettingsFormModel 暂存并保存编辑。
+ * 司南设置，使用 SettingsFormModel 暂存并保存编辑。
  * runtime external：primitives/store 由前端 ModuleLoader 提供（dsh.client.external）。
  */
 
@@ -246,7 +247,7 @@ function SettingsCard(props: any): React.ReactElement {
     <div className="dsho-settings">
       <fieldset className="dsho-settings-section" disabled={disabled || !state.available}>
         <div className="dsho-settings-heading">
-          <div><h3>{MEMORY_LABEL}</h3><p>主控助理、通用执行和标准模式共享。切换从下一轮生效。</p></div>
+          <div><h3>{MEMORY_LABEL}</h3><p>{NAVI_NAME}、通用执行和标准模式共享。切换从下一轮生效。</p></div>
           <primitives.Switch checked={state.memoryEnabled} disabled={disabled || !state.available}
             label={MEMORY_LABEL} onChange={props.setMemory} />
         </div>
@@ -305,7 +306,7 @@ export function registerSettingsCard(ctx: any): void {
         name: 'plugins.item',
         id: SETTINGS_ID,
         order: 26,
-        label: () => '主控模式',
+        label: () => `${NAVI_NAME}·设置`,
         inject: () => controller.inject(),
       }, SettingsCard),
     )),

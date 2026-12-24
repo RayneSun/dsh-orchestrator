@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createSystemMessage, type ContextFormed, type SystemMessage } from '@deepseek-ai/dsh-llm'
 import { joinContextSections, PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
+import { NAVI_ENGLISH_NAME, NAVI_NAME } from '../identity.ts'
 import { hasLeadMemoryCapability } from '../messages.ts'
 import { LEAD_PRESET } from '../workers/catalog.ts'
 import { skillLookup } from '../workers/module-context.ts'
@@ -40,8 +41,8 @@ function staleMemoryPrompt(message: SystemMessage, showLeadCapability: boolean):
     if (block?.type !== 'text') return false
     if (section.name === legacyMemoryInstructions) return block.text.includes('# 长期记忆')
     if (section.name !== PERSONA_PREFIX_SECTION) return false
-    if (hasLeadMemoryCapability(block.text)) return !showLeadCapability
-    return showLeadCapability && block.text.startsWith('你是用户的主控助理')
+    return block.text.startsWith('你是用户的主控助理')
+      || (block.text.startsWith(`你是${NAVI_NAME}（${NAVI_ENGLISH_NAME}）`) && hasLeadMemoryCapability(block.text) !== showLeadCapability)
   }) === true
 }
 

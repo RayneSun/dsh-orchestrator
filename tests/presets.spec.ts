@@ -11,8 +11,12 @@ describe('Orchestrator agent presets', () => {
   })
 
   it('只有执行会话挂载 AGENTS，Lead 装载原生读写但不装载补丁工具', () => {
-    const lead = byId.get(LEAD_PRESET)!.plugins
-    expect(lead.find(row => row.id === 'persona')!.config).toMatchObject({ includeRuntimeContext: false })
+    const { name, plugins: lead } = byId.get(LEAD_PRESET)!
+    expect(name).toBe('司南')
+    expect(lead.find(row => row.id === 'persona')!.config).toMatchObject({
+      includeRuntimeContext: false,
+      prefix: expect.stringContaining('你是司南（Navi）'),
+    })
     expect(lead.find(row => row.id === 'tool-fs')!.config).toMatchObject({ read: true, readImage: true, write: true, edit: true, applyPatch: false })
     for (const id of ['agent-instructions', 'tool-todo', 'skill-filesystem']) expect(lead.some(row => row.id === id)).toBe(false)
     const instructions = byId.get(WORKER_PRESET)!.plugins.filter(row => row.id === 'agent-instructions')
@@ -100,10 +104,10 @@ describe('Orchestrator agent presets', () => {
     expect(names.has('@deepseek-ai/dsh-tool-schedule')).toBe(false)
   })
 
-  it('bundle patch 自动把 Lead 预设设为默认，无需用户手改配置文件', () => {
+  it('bundle patch 不把新建会话改成主控', () => {
     const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
     expect(patch).toContain('id: agent-preset-registry')
-    expect(patch).toContain('selectedDefault: may-orchestrator-lead')
+    expect(patch).not.toContain('selectedDefault: may-orchestrator-lead')
     expect(patch).toContain('default: standard')
   })
 })

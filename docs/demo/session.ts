@@ -1,4 +1,5 @@
 import { createInteractionRuntime } from '@demo-core/src/interaction/runtime.ts'
+import type { DisplaySnapshot } from '@demo-core/src/interaction/contract.ts'
 import { createDemoRequestClient } from '@demo-core/docs/demo/shared-request.ts'
 import {
   askUser, DECISION_RENDERER, finishResult, outlineHandoff, parseDecisionAnswer, reportOutlinePause,
@@ -12,6 +13,7 @@ import { createConversation, createTask, snapshotResultSchema, type Conversation
 export const leadId = 'demo-main'
 export const childId = 'demo-quarterly-report'
 export const notesId = 'demo-minutes'
+const scheduleId = 'quarterly-meeting'
 const storageKey = 'orchestrator-board-demo'
 const title = '季度经营汇报'
 const markdown = '# 季度经营分析\n\n## 第 1 页　经营概况\n\n- 收入、利润及目标完成率\n\n## 第 2 页　业务增长\n\n- 对比各业务线的增长情况\n\n## 第 3 页　下一季度计划\n\n- 重点项目和资源安排'
@@ -22,7 +24,9 @@ const steps = [
   { content: '制作演示文稿', status: 'pending' as const },
 ]
 
-function fresh(waiting: boolean) {
+type DemoScenario = 'outline' | 'progress'
+
+function fresh(scenario: DemoScenario) {
   const at = new Date().toISOString()
   const seed = createConversation({
     id: 'quarterly', childSessionId: childId, parentSessionId: leadId, title,
@@ -32,16 +36,18 @@ function fresh(waiting: boolean) {
     id: 'quarterly-task', conversationId: seed.id, parentSessionId: leadId, predecessorTaskId: null,
     subject: title, prompt: '根据经营数据做一套 8 页汇报 PPT，先确认大纲。',
   })
-  const task = transitionTask({
+  const running = transitionTask(scenario === 'progress' ? {
+    ...initial, requestedModel: 'DeepSeek',
+  } : {
     ...initial, startedAt: new Date(Date.now() - 120_000).toISOString(), progressSteps: steps,
-  }, { status: 'input_required', pendingRequests: [] }, at)
-  const conv = awaitingConversation({ ...activateConversation(seed, task.id, at), state: 'running' }, at)
+  }, { status: 'running' }, at)
+  const active = activateConversation(seed, running.id, at)
+  const task = scenario === 'progress' ? running
+    : transitionTask(running, { status: 'input_required', pendingRequests: [] }, at)
   return {
     runId: crypto.randomUUID(),
-    task: waiting ? task : pauseTask(task, {
-      reason: '等待你调整大纲', instruction: '请在原会话中修改大纲，发送消息后将继续制作。',
-    }, { eventId: 'example-pause', queuedMessageIds: [] }, at),
-    conv: waiting ? conv : pauseConversation(conv, task.id, at),
+    task,
+    conv: scenario === 'outline' ? awaitingConversation(active, at) : active,
     outline: { file: 'outline.md', project: 'quarterly-report', markdown, revision: 1 },
     reply: '',
     scheduleStatus: 'pending' as 'pending' | 'done',
@@ -55,14 +61,14 @@ function read(): DemoState | undefined {
   try { return JSON.parse(localStorage.getItem(storageKey) ?? 'null') ?? undefined }
   catch { return undefined }
 }
-let state = read() ?? fresh(false)
+let state = read() ?? fresh('progress')
 function update(patch: Partial<DemoState>) {
   state = { ...state, ...patch }
   try { localStorage.setItem(storageKey, JSON.stringify(state)) } catch { /* The current tab can still run the demo. */ }
   notify()
 }
 
-export const runtime = createInteractionRuntime({
+const runtime = createInteractionRuntime({
   executionId: 'orchestrator-demo',
   statuses: { [`${taskPausedEvent}@1`]: payload => taskPauseInput.safeParse(payload).error?.message },
   customAnswers: {
@@ -72,6 +78,20 @@ export const runtime = createInteractionRuntime({
     },
   },
 })
+const resultDisplay = {
+  uiRef: 'ui_b1fbd981-87a0-4a56-88ab-6b7d0678efcc',
+  placement: 'reference',
+  card: {
+    type: 'display', title: '经营汇报结果', initialView: 'expanded',
+    expanded: { blocks: [{ type: 'genui', spec: { items: [
+      { type: 'stat', label: '完成页数', value: '8 页' },
+      { type: 'stat', label: '核对项', value: '3 项' },
+    ] } }] },
+  },
+} satisfies DisplaySnapshot
+export function resolveDisplay(uiRef: string) {
+  return uiRef === resultDisplay.uiRef ? resultDisplay : undefined
+}
 export const coreClient = createDemoRequestClient(runtime, { resolve: () => undefined }, childId)
 let currentRequestId: string | undefined
 
@@ -91,7 +111,7 @@ async function openQuestion() {
     update({
       task: pauseTask(state.task, {
         reason: '等待你调整大纲', instruction: '请在原会话中修改大纲，发送消息后将继续制作。',
-      }, { eventId: updateEvent?.eventId ?? runId, queuedMessageIds: [] }, at),
+      }, { eventId: updateEvent?.eventId ?? runId, queuedMessageIds: [], requestId: request.id }, at),
       conv: pauseConversation(state.conv, state.task.id, at),
     })
   } else {
@@ -138,30 +158,35 @@ const notesTask = transitionTask(createTask({
 }), { status: 'completed', result: '整理了 3 项待办。' })
 const notesConv = settleConversation(notesSeed, notesTask)
 
-function taskView({ pauseSource: _pauseSource, questionRequestId: _legacy, settlement: _settlement, ...task }: TaskRecord) {
-  return { ...task, hasActiveSchedule: false }
+function taskView({ pauseSource, questionRequestId: _legacy, settlement: _settlement, ...task }: TaskRecord) {
+  return { ...task, pauseRequestId: pauseSource?.requestId, hasActiveSchedule: false }
 }
 function convView(conv: ConversationRecord) { return { ...conv, hasActiveSchedule: false } }
 
 export const orchestrator = {
   async snapshot({ parentSessionId }: { parentSessionId: string }) {
-    const request = currentRequestId && runtime.getSnapshot().requests[currentRequestId]
-    const task = request && request.status === 'pending' && state.task.status === 'input_required'
-      ? { ...state.task, pendingRequests: [{ requestId: request.requestId, title: request.card.title }] }
-      : state.task
+    const request = currentRequestId ? runtime.getSnapshot().requests[currentRequestId] : undefined
+    let task = state.task
+    if (request?.status === 'pending' && task.status === 'input_required') {
+      task = { ...task, pendingRequests: [{ requestId: request.requestId, title: request.card.title }] }
+    } else if (task.status === 'completed') {
+      task = { ...task, artifacts: [state.outline.file], uiRef: resultDisplay.uiRef }
+    }
     const value = snapshotResultSchema.parse(parentSessionId === leadId ? {
       conversations: [convView(state.conv), convView(notesConv)],
       tasks: [taskView(task), taskView(notesTask)],
       schedules: [{
-        id: 'quarterly-meeting', conversationId: state.conv.id, parentSessionId: leadId,
+        id: scheduleId, conversationId: state.conv.id, parentSessionId: leadId,
         conversationTitle: title, title: '季度经营汇报会', status: state.scheduleStatus, priority: 'P1',
-        startAt: new Date(Date.parse(state.task.createdAt) + 3_600_000).toISOString(),
+        startAt: state.task.createdAt,
+        attachments: state.task.status === 'completed' ? [{ path: state.outline.file, name: '汇报大纲' }] : [],
         createdAt: state.task.createdAt, updatedAt: state.task.updatedAt,
       }],
     } : { conversations: [], tasks: [], schedules: [] })
     return { ok: true as const, value }
   },
-  async setScheduleStatus({ status }: { scheduleId: string; status: 'pending' | 'done' }) {
+  async setScheduleStatus({ scheduleId: id, status }: { scheduleId: string; status: 'pending' | 'done' }) {
+    if (id !== scheduleId) return { ok: false, error: { message: '找不到示例日程' } }
     update({ scheduleStatus: status })
     return { ok: true }
   },
@@ -174,10 +199,24 @@ export const demo = {
     demoListeners.add(listener)
     return () => { demoListeners.delete(listener) }
   },
-  restart() {
-    update(fresh(true))
+  restart(scenario: DemoScenario) {
+    update(fresh(scenario))
     syncQuestion()
     notify()
+  },
+  advanceProgress() {
+    const { task } = state
+    if (!canAdvanceProgress(task)) return
+    const first = !task.progressSteps.length
+    const activeStep = first ? 1 : 2
+    const progressSteps = steps.map((step, index) => ({
+      content: step.content,
+      status: index < activeStep ? 'completed' as const : index === activeStep ? 'in_progress' as const : 'pending' as const,
+    }))
+    const progressNote = first ? '已整理经营数据，正在生成汇报大纲。' : '汇报大纲已生成，正在核对页数和内容。'
+    update({
+      task: transitionTask({ ...task, progressSteps }, { status: 'running', header: '准备汇报', progressNote }),
+    })
   },
   async saveOutline(value: string, expected: number, runId: string) {
     if (state.runId !== runId || state.outline.revision !== expected) throw new Error('大纲已更新，请刷新后重试')
@@ -196,4 +235,9 @@ export const demo = {
     }, { status: 'completed', result: '季度经营汇报已完成，共 8 页。' })
     update({ task, conv: settleConversation(state.conv, task) })
   },
+}
+
+export function canAdvanceProgress(task: TaskRecord) {
+  return task.status === 'running' &&
+    (!task.progressSteps.length || task.progressSteps[1]?.status === 'in_progress')
 }

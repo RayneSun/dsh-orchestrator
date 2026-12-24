@@ -1,6 +1,7 @@
 import { TYPERT_REMOTE } from './remote.ts'
 
 const signatures = {
+  openLead: 'openLead(request: OpenLeadRequest): Promise<OpenLeadResult>',
   snapshot: 'snapshot(request: SnapshotRequest): Promise<Snapshot>',
   setScheduleStatus: 'setScheduleStatus(request: SetScheduleStatusRequest): Promise<SetScheduleStatusResult>',
   checkWorkerTools: 'checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult>',

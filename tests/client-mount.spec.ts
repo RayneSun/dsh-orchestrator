@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { apply } from '../src/client/index.tsx'
 import { configuredModules, parseModuleYaml, withBundleModules, type ModuleDocument } from '../src/workers/modules.ts'
 
+vi.mock('@cmjt/dsh-interaction-core', () => ({ RequestView: vi.fn() }))
+
 function createHarness() {
   const snapshot = vi.fn(async () => ({ ok: true as const, value: { conversations: [], tasks: [] } }))
   const rootRemote = {
@@ -25,6 +27,8 @@ function createHarness() {
 
   const scoped: any = {
     remote: scopedRemote,
+    provide: vi.fn(),
+    uiSession: { adapter: { current: { getSnapshot: () => ({}), subscribe: () => vi.fn() } } },
     get: vi.fn((name: string) => name === 'dshInteractionClient' ? interaction : undefined),
     uiWorkspace,
     sidebarRight,
@@ -35,6 +39,7 @@ function createHarness() {
     },
     effect: vi.fn((dispose: () => unknown) => { void dispose() }),
     slots: {
+      entries: () => [], subscribe: () => vi.fn(),
       inject: vi.fn((name: string, factory: () => unknown) => {
         factory()
         const index = entries.findIndex(entry => entry.name === name)
@@ -71,7 +76,7 @@ describe('client orchestrator mount', () => {
       name: 'plugins.item',
       options: expect.objectContaining({ id: '@cmjt/dsh-orchestrator/settings', label: expect.any(Function) }),
     }))
-    expect(harness.entries.find(entry => entry.name === 'plugins.item')?.options.label()).toBe('主控模式')
+    expect(harness.entries.find(entry => entry.name === 'plugins.item')?.options.label()).toBe('司南·设置')
     expect(harness.entries.some(entry => entry.name === 'plugins.row.config')).toBe(false)
     expect(harness.scoped.configForms.get).toHaveBeenCalledWith('may-dsh-orchestrator')
 
@@ -83,8 +88,12 @@ describe('client orchestrator mount', () => {
     expect(props.orchestrator.snapshot).toBe(harness.snapshot)
     expect(await props.orchestrator.snapshot({ parentSessionId: 'parent-session' })).toMatchObject({ ok: true })
     expect(props.remoteEvents.$on).toBe(harness.scoped.remote.$on)
-    expect(props.uiWorkspace.openSession).toBe(harness.scoped.uiWorkspace.openSession)
-    expect(props.interaction).toBe(harness.interaction)
+    expect(props.navigation.enterChild).toBeTypeOf('function')
+    expect(props.resources.file).toBeTypeOf('function')
+    expect(harness.entries.some(e => e.name === 'sidebar.session.action')).toBe(true)
+    expect(harness.scoped.provide).toHaveBeenCalledWith('orchestratorNavigation', { mode: expect.any(Function) })
+    expect(props.interaction.client).toBe(harness.interaction)
+    expect(props.interaction.CardDialog).toBe(harness.interaction.CardDialog)
     expect(harness.entries.some(entry => entry.name === 'shell.overlay')).toBe(false)
 
     const header = harness.entries.find(entry => entry.options.id === '@cmjt/dsh-orchestrator/header')

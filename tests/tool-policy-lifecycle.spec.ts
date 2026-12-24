@@ -130,12 +130,14 @@ targets:
   await expect(preStep).resolves.toMatchObject({ kind: 'enter' })
   expect(conversations.get(conv.id)).toMatchObject({ state: 'paused', activeTaskId: task.id })
   expect(service.snapshotFor('main').tasks[0]).not.toHaveProperty('pauseSource')
+  expect(service.snapshotFor('main').tasks[0].pauseRequestId).toBe('request')
   expect(service.deliverPendingTask).not.toHaveBeenCalled()
 
   event('user/message', reminder)
   event('user/message', user)
   await tracker.active().resumeCommit
   expect(tasks.get(task.id)).toMatchObject({ status: 'running', lastResumedAt: expect.any(String) })
+  expect(service.snapshotFor('main').tasks[0]).not.toHaveProperty('pauseRequestId')
   expect(conversations.get(conv.id)).toMatchObject({ state: 'running', activeTaskId: task.id })
   expect(service.managedWorkerWorkspace(worker)).toBe('/tmp/project')
   expect(service.emitChanged).toHaveBeenCalledTimes(2)

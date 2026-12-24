@@ -1,4 +1,5 @@
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
+import { NAVI_NAME } from './identity.ts'
 import { LEAD_PROMPT, WORKER_PROMPT } from './messages.ts'
 import { commonWorkerCapabilities, leadCapabilities, presetSkillScope } from './capabilities.ts'
 import { LEAD_PRESET, WORKER_PRESET } from './workers/catalog.ts'
@@ -34,9 +35,9 @@ export function buildPresetDefinitions(): PresetDefinition[] {
   return [
     {
       id: LEAD_PRESET,
-      name: '主控助理',
+      name: NAVI_NAME,
       order: 8,
-      description: '只负责路由和编排，把执行工作分发给持久执行 Worker',
+      description: '接收需求、安排子会话执行、跟进进度并汇总结果',
       plugins: [
         {
           id: 'persona',

@@ -1,19 +1,25 @@
 {
   "name": "@cmjt/dsh-orchestrator",
   "version": "0.4.4",
-  "description": "DSH 主控助理编排插件：Lead 通过持久子会话和 TaskRun 分发后台任务",
+  "description": "Navi（司南）是 DSH 的任务助理，负责安排子会话执行、跟进进度和汇总结果。",
   "type": "module",
   "main": "./lib/index.js",
+  "icon": "./assets/icon.svg",
   "exports": {
     ".": "./lib/index.js",
+    "./icon": "./assets/icon.svg",
+    "./locale/*.json": "./locale/*.json",
     "./client": "./lib/client.js",
+    "./assets/*": "./lib/assets/*",
     "./typert": "./lib/typert.host.js",
     "./remote": "./lib/typert.remote-client.js",
     "./worker-runtime": "./lib/worker-runtime.js",
     "./package.json": "./package.json"
   },
   "files": [
+    "assets",
     "lib",
+    "locale",
     "prompts",
     "skills/hippocampus-memory",
     "cordis.patch.yml",
@@ -60,7 +66,8 @@
     "@deepseek-ai/schemastery": "3.20.0"
   },
   "devDependencies": {
-    "@cmjt/dsh-interaction-core": "0.3.0",
+    "@deepseek-ai/dsh-util-workspace-path": "0.3.0-rc.3",
+    "@cmjt/dsh-interaction-core": "http://moma.hq.cmcc/moma-harness/npm/@cmjt/dsh-interaction-core/-/dsh-interaction-core-0.3.0.tgz",
     "@deepseek-ai/cordis": "4.2.0",
     "@deepseek-ai/dsh-agent": "0.3.0-rc.3",
     "@deepseek-ai/dsh-agent-preset-registry": "0.3.0-rc.3",
@@ -183,7 +190,7 @@
     "task-runner"
   ],
   "publishConfig": {
-    "registry": "http://36.138.53.195:4873/"
+    "registry": "http://moma.hq.cmcc/moma-harness/npm/"
   },
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
