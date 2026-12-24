@@ -39,6 +39,7 @@
   color: light-dark(#2b5899,#b2d1ff); font: inherit; font-size: 14px; font-weight: 500; cursor: pointer;
 }
 .dsho-source:hover { background: light-dark(#e5eeff,#304875) }
+.dsho-source.dsho-archived { cursor: default; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-2); border-color: currentColor }
 .dsho-source span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 .dsho-source svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round }
 

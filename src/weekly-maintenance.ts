@@ -3,15 +3,12 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promise
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { readPrompt } from '../messages.ts'
-import { LEAD_PRESET } from '../workers/catalog.ts'
-import { legacyDaydreamPreset } from './names.ts'
+import { readPrompt } from './messages.ts'
+import { LEAD_PRESET } from './workers/catalog.ts'
+import { legacyDaydreamPreset } from './memory/names.ts'
 
-const title = '白日梦'
-const tag = '<!-- dsh-orchestrator:daydream -->'
-const prompt = `${tag}\n${readPrompt('daydream')}`
+const titles = { daydream: '白日梦', declutter: '断舍离' }
 const promptRevision = (text: string) => createHash('sha256').update(text).digest('hex')
-const revision = promptRevision(prompt)
 
 type CreationTarget = { kind: 'new_once'; create: { cwd: string; agentPreset: string } }
 type StoredTarget =
@@ -20,9 +17,7 @@ type StoredTarget =
   | { kind: 'session'; sessionId: string }
 type SchedulePatch = { prompt?: string; active?: boolean; target?: CreationTarget }
 
-const isDaydreamPreset = (preset: string | undefined) => preset === LEAD_PRESET || preset === legacyDaydreamPreset
-
-interface DaydreamTask {
+interface MaintenanceTask {
   id: string
   prompt: string
   status: string
@@ -31,20 +26,20 @@ interface DaydreamTask {
   lastDelivery?: { targetSessionId: string }
 }
 
-interface DaydreamSchedule {
-  catalog(): Promise<DaydreamTask[]>
+interface MaintenanceSchedule {
+  catalog(): Promise<MaintenanceTask[]>
   create(request: {
     title: string
     prompt: string
     timing: { kind: 'cron'; cron: { expression: string; time_zone: string } }
     target: CreationTarget
-  }): Promise<DaydreamTask>
+  }): Promise<MaintenanceTask>
   edit(request: {
     id: string
     action: 'update'
     expectedUpdatedAt: string | null
     patch: SchedulePatch
-  }): Promise<DaydreamTask | { code: string }>
+  }): Promise<MaintenanceTask | { code: string }>
 }
 
 interface Registration {
@@ -65,41 +60,52 @@ async function readRegistration(path: string): Promise<Registration | undefined>
   if (!record?.id || typeof record.id !== 'string' ||
     (record.sessionId !== undefined && (typeof record.sessionId !== 'string' || !record.sessionId)) ||
     (record.revision !== undefined && typeof record.revision !== 'string') ||
-    (record.pausedAt !== undefined && typeof record.pausedAt !== 'string')) throw new Error('白日梦登记记录无效')
+    (record.pausedAt !== undefined && typeof record.pausedAt !== 'string')) throw new Error('维护任务登记记录无效')
   return record as Registration
 }
 
 async function saveRegistration(directory: string, path: string, registration: Registration) {
   const stage = await mkdtemp(join(directory, '.registration-'))
   try {
-    const file = join(stage, 'daydream.json')
+    const file = join(stage, 'registration.json')
     await writeFile(file, JSON.stringify(registration), { mode: 0o600 })
     await rename(file, path)
   } finally { await rm(stage, { recursive: true, force: true }) }
 }
 
-export class Daydream {
+export class WeeklyMaintenance {
+  private readonly tag: string
+  private readonly prompt: string
+  private readonly revision: string
+  private readonly title: string
   private readonly directory: string
   readonly workspace: string
   private readonly receipt: string
-  private schedule?: DaydreamSchedule
+  private schedule?: MaintenanceSchedule
   private registration?: Registration
   private pending = Promise.resolve()
 
-  constructor(private readonly host: Context, profileDir: string, private readonly enabled: () => boolean) {
-    this.directory = join(profileDir, 'data', 'dsh-orchestrator', 'daydream')
+  constructor(private readonly host: Context, profileDir: string, private readonly name: keyof typeof titles,
+    private readonly enabled: () => boolean = () => true) {
+    this.title = titles[name]
+    this.tag = `<!-- dsh-orchestrator:${name} -->`
+    this.prompt = `${this.tag}\n${readPrompt(name)}`
+    this.revision = promptRevision(this.prompt)
+    this.directory = join(profileDir, 'data', 'dsh-orchestrator', name)
     this.workspace = join(this.directory, 'workspace')
     this.receipt = join(this.directory, 'registration.json')
   }
 
+  get sessionId() { return this.registration?.sessionId }
+
   start() {
     this.host.inject(['schedule', 'sessionController'], ctx => {
-      const schedule = ctx.get('schedule') as DaydreamSchedule
+      const schedule = ctx.get('schedule') as MaintenanceSchedule
       ctx.effect(() => {
         this.schedule = schedule
         void this.refresh()
         return () => { if (this.schedule === schedule) this.schedule = undefined }
-      }, 'orchestrator: daydream schedule')
+      }, `orchestrator: ${this.title} schedule`)
     })
   }
 
@@ -107,7 +113,7 @@ export class Daydream {
     this.pending = this.pending.then(async () => {
       const schedule = this.schedule
       if (schedule) await this.reconcile(schedule)
-    }).catch(error => this.host.logger.warn(`Orchestrator: 白日梦登记失败：${String(error)}`))
+    }).catch(error => this.host.logger.warn(`Orchestrator: ${this.title}登记失败：${String(error)}`))
     return this.pending
   }
 
@@ -116,11 +122,11 @@ export class Daydream {
     const { schedule, registration } = this
     if (!this.enabled() || registration?.id !== scheduleId || registration.sessionId !== sessionId || !schedule) return false
     const task = (await schedule.catalog()).find(entry => entry.id === scheduleId)
-    return this.enabled() && !!task && task.target.kind !== 'new' && task.target.sessionId === sessionId
+    return this.enabled() && task?.status === 'active' && task.target.kind !== 'new' && task.target.sessionId === sessionId
       && (task.target.kind === 'session' || task.target.create.cwd === this.workspace && task.target.create.agentPreset === LEAD_PRESET)
   }
 
-  private async targetPreset({ target, lastDelivery }: DaydreamTask, known?: Registration): Promise<string | undefined> {
+  private async targetPreset({ target, lastDelivery }: MaintenanceTask, known?: Registration): Promise<string | undefined> {
     if (target.kind !== 'session') {
       return target.create.cwd === this.workspace ? target.create.agentPreset : undefined
     }
@@ -130,16 +136,18 @@ export class Daydream {
     return stored?.header.cwd === this.workspace ? stored.header.agentPreset : undefined
   }
 
-  private async reconcile(schedule: DaydreamSchedule, retryConflict = true): Promise<void> {
+  private async reconcile(schedule: MaintenanceSchedule, retryConflict = true): Promise<void> {
+    const { title, prompt, revision, tag } = this
+    const isMaintenancePreset = (preset?: string) => preset === LEAD_PRESET || this.name === 'daydream' && preset === legacyDaydreamPreset
     const known = await readRegistration(this.receipt)
     this.registration = known
     const enabled = this.enabled()
     if (!known && !enabled) return
-    const candidates: DaydreamTask[] = []
+    const candidates: MaintenanceTask[] = []
     for (const task of await schedule.catalog()) {
-      if (known ? task.id === known.id : task.prompt.startsWith(tag) && isDaydreamPreset(await this.targetPreset(task))) candidates.push(task)
+      if (known ? task.id === known.id : task.prompt.startsWith(tag) && isMaintenancePreset(await this.targetPreset(task))) candidates.push(task)
     }
-    if (candidates.length > 1) throw new Error('发现多个白日梦任务，请在自动化任务中核对')
+    if (candidates.length > 1) throw new Error(`发现多个${title}任务，请在自动化任务中核对`)
     const [task] = candidates
     const target: CreationTarget = { kind: 'new_once', create: { cwd: this.workspace, agentPreset: LEAD_PRESET } }
     if (!task) {
@@ -151,12 +159,12 @@ export class Daydream {
         timing: { kind: 'cron', cron: { expression: '0 14 * * 5', time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' } },
         target,
       })
-      if (created.target.kind !== 'new_once') throw new Error('白日梦未获得原生会话预约')
+      if (created.target.kind !== 'new_once') throw new Error(`${title}未获得原生会话预约`)
       await this.record({ id: created.id, revision, sessionId: created.target.sessionId })
       return
     }
     const preset = await this.targetPreset(task, known)
-    if (!isDaydreamPreset(preset)) return
+    if (!isMaintenancePreset(preset)) return
 
     const patch: SchedulePatch = {}
     if (task.target.kind === 'new' || preset === legacyDaydreamPreset) patch.target = target
@@ -177,7 +185,7 @@ export class Daydream {
       pausedAt = patch.active === false || pausedAt && patch.active === undefined ? updated.updatedAt : undefined
       destination = updated.target
     }
-    if (destination.kind === 'new') throw new Error('白日梦未获得原生会话预约')
+    if (destination.kind === 'new') throw new Error(`${title}未获得原生会话预约`)
     const { sessionId } = destination
     if (known?.revision !== revision || known.sessionId !== sessionId || known.pausedAt !== pausedAt) {
       await this.record({ id: task.id, revision, sessionId, ...(pausedAt && { pausedAt }) })

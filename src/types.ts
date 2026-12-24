@@ -4,10 +4,10 @@ import { normalizeTimePoint, resolveScheduleTimes } from './schedule-time.ts'
 export { normalizeTimePoint, normalizeDateOnly, isDateOnly, resolveScheduleTimes, scheduleConsistencyError } from './schedule-time.ts'
 
 const conversationStates = ['provisioning', 'running', 'idle', 'input_required', 'paused', 'failed'] as const
-const taskStatuses = ['queued', 'running', 'input_required', 'paused', 'completed', 'failed', 'interrupted'] as const
 export const activeTaskStatuses = ['queued', 'running'] as const
 /** 真正结束 TaskRun 的状态；input_required 仍在同一轮阻塞等待。 */
 export const terminalTaskStatuses = ['completed', 'failed', 'interrupted'] as const
+const taskStatuses = [...activeTaskStatuses, 'input_required', 'paused', ...terminalTaskStatuses] as const
 
 /** 设置页的终态投递开关（volatile，即时生效）；问题卡永不投递 Lead。 */
 export interface DeliveryToggles {
@@ -227,6 +227,9 @@ export const questionAnswerSchema = z.object({
 }).strict()
 export type QuestionAnswer = z.infer<typeof questionAnswerSchema>
 
+export const DEFAULT_FORGET_DAY = 15
+export const archiveInputSchema = z.strictObject({ conversationIds: z.array(trimmed).min(1) })
+
 const baseConversationSchema = z.object({
   id: trimmed,
   childSessionId: trimmed,
@@ -240,6 +243,8 @@ const baseConversationSchema = z.object({
   outline: outlineSchema,
   activeTaskId: z.string().nullable().default(null),
   lastTaskId: z.string().nullable().default(null),
+  archivedAt: trimmed.optional(),
+  archivePending: z.boolean().optional(),
   state: z.enum(conversationStates).default('provisioning'),
   revision: z.number().int().nonnegative().default(0),
   createdAt: z.string(),
@@ -348,6 +353,10 @@ const snapshotTaskSchema = taskSchema.omit({ settlement: true, questionRequestId
 })
 
 export const snapshotResultSchema = z.object({
+  archivedSources: z.array(z.strictObject({
+    id: trimmed, title: trimmed, childSessionId: trimmed, parentSessionId: trimmed,
+    workspaceDir: trimmed.optional(), messageIds: z.array(trimmed),
+  })).optional(),
   conversations: z.array(baseConversationSchema.extend({
     /** 由宿主定时任务推导，不落库；任一活动 schedule 为 true，否则明确返回 false。 */
     hasActiveSchedule: z.boolean().default(false),

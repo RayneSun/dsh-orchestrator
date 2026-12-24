@@ -81,6 +81,189 @@ function harness() {
   return { service, ...execution, conversation, task, conversations, tasks, tables, scheduleList }
 }
 
+describe('子会话永久归档', () => {
+  function setup() {
+    const f = harness()
+    const archivedSessionIds: string[] = []
+    const archiveSession = vi.fn(async (id: string) => { archivedSessionIds.push(id) })
+    const scheduled = new Map<string, string>()
+    const allows = vi.fn((_target: { id: string }) => true)
+    const services = {
+      workspaceRegistry: { archivedSessionIds, archiveSession },
+      schedule: { catalog: async () => [...scheduled].map(([sessionId, status]) => ({ target: { sessionId }, status })) },
+      remoteAccess: { allows },
+    }
+    Object.assign(f.tables, { bindings: new Map([['lead', { sessionId: 'lead' }]]) })
+    f.service.hostCtx.get = (name: keyof typeof services) => services[name]
+    f.service.hostCtx.agents = { get: () => undefined }
+    f.service.hostCtx.sessionPersistence = { stat: async () => ({}) }
+    const request = { parentSessionId: 'lead', conversationId: f.conversation.id, revision: f.conversation.revision }
+    const ended = (id: string, days: number) => {
+      const endedAt = new Date(Date.now() - days * 86_400_000).toISOString()
+      const conv = { ...f.conversation, id, childSessionId: id, activeTaskId: null, state: 'idle' as const, lastTaskId: id }
+      const task = { ...f.task, id, conversationId: id, endedAt, status: 'completed' as const }
+      f.conversations.set(id, conv)
+      f.tasks.set(id, task)
+      return { conv, task }
+    }
+    return { ...f, request, allows, archiveSession, archivedSessionIds, scheduled, ended }
+  }
+
+  it('手动确认须同时有两个会话的权限和当前版本，强制停止后不可再派发或回投', async () => {
+    const f = setup()
+    f.allows.mockReturnValueOnce(true).mockReturnValueOnce(false)
+    await expect(f.service.archiveConversation(f.request)).rejects.toThrow('无法访问')
+    await expect(f.service.archiveConversation({ ...f.request, revision: -1 })).rejects.toThrow('已变化')
+    expect(f.archiveSession).not.toHaveBeenCalled()
+    f.tasks.set('old', { ...f.task, id: 'old', status: 'completed', delivery: { state: 'pending', attempts: 0 } })
+    f.tasks.set('done', { ...f.task, id: 'done', status: 'completed', delivery: {
+      state: 'delivered', messageId: 'message', deliveredAt: new Date().toISOString(),
+    } })
+    f.tables.schedules.set('todo', { conversationId: 'conversation', parentSessionId: 'lead', status: 'pending' })
+    await f.service.archiveConversation(f.request)
+    expect(f.archiveSession).toHaveBeenCalledExactlyOnceWith('worker', { stopActivity: true })
+    expect(f.tracker.active()).toBeUndefined()
+    expect(f.tasks.get('task')?.status).toBe('interrupted')
+    expect(f.tasks.get('task')?.delivery).toBeUndefined()
+    expect(f.tasks.get('old')?.delivery).toBeUndefined()
+    expect(f.service.conversationCandidates('lead')).toEqual([])
+    expect(await f.service.snapshot({ parentSessionId: 'lead' })).toMatchObject({
+      conversations: [], tasks: [], schedules: [{ conversationTitle: '演示' }],
+      archivedSources: [{ id: 'conversation', messageIds: ['message'] }],
+    })
+    await expect(f.service.provisionDispatch({ conversationId: 'conversation' }, {}, 'lead')).rejects.toThrow('永久归档')
+    await f.service.archiveConversation(f.request)
+    expect(f.archiveSession).toHaveBeenCalledOnce()
+    expect(f.service.deliverPendingTask).not.toHaveBeenCalled()
+  })
+
+  it('原生失败撤销意图，批量归档逐项检查归属并返回结果', async () => {
+    const f = setup()
+    f.ended('other', 20).conv.parentSessionId = 'elsewhere'
+    f.ended('ok', 15)
+    f.archiveSession.mockRejectedValueOnce(new Error('拒绝'))
+    const result = await f.service.archiveBatch('lead', ['conversation', 'other', 'ok'])
+    expect(result).toMatchObject({ archived: ['ok'], skipped: [{ error: '拒绝' }, { conversationId: 'other' }] })
+    expect(f.conversations.get('conversation')).toEqual(f.conversation)
+    expect(f.tasks.get('task')).toEqual(f.task)
+    expect(f.archivedSessionIds).toEqual(['ok'])
+  })
+
+  it('自动归档在二次核对定时任务期间被取消时，不写入归档意图', async () => {
+    const f = setup()
+    f.ended('old', 30)
+    const batch = await f.service.archiveReview()
+    const controller = new AbortController()
+    const schedule = f.service.hostCtx.get('schedule')
+    vi.spyOn(schedule, 'catalog').mockImplementationOnce(async () => {
+      controller.abort()
+      return []
+    })
+    await expect(f.service.archiveBatch('lead', ['old'], batch, controller.signal)).rejects.toThrow()
+    expect(f.archiveSession).not.toHaveBeenCalled()
+    expect(f.conversations.get('old')?.archivedAt).toBeUndefined()
+  })
+
+  it('归档意图落盘时取消，撤回意图并保留原任务', async () => {
+    const f = setup()
+    const controller = new AbortController()
+    const put = f.conversations.set.bind(f.conversations)
+    vi.spyOn(f.conversations, 'set').mockImplementationOnce((id, record) => {
+      const result = put(id, record)
+      controller.abort()
+      return result
+    })
+    await expect(f.service.archiveBatch('lead', ['conversation'], undefined, controller.signal)).rejects.toThrow()
+    expect(f.archiveSession).not.toHaveBeenCalled()
+    expect(f.conversations.get('conversation')).toEqual(f.conversation)
+    expect(f.tasks.get('task')).toEqual(f.task)
+  })
+
+  it('原生已归档但收尾写入失败时仍可启动，后续重试只补齐本地记录', async () => {
+    const f = setup()
+    f.conversations.set('conversation', { ...f.conversation, archivedAt: new Date().toISOString(), archivePending: true })
+    f.archivedSessionIds.push('worker')
+    vi.spyOn(f.tasks, 'set').mockImplementationOnce(() => { throw new Error('临时不可写') })
+    await f.service.recoverRuntimeState()
+    expect(f.conversations.get('conversation')?.archivePending).toBe(true)
+    expect(f.service.hostCtx.logger.warn).toHaveBeenCalledOnce()
+    await f.service.recoverDeliveries()
+    expect(f.conversations.get('conversation')?.archivePending).toBeUndefined()
+    expect(f.tasks.get('task')?.status).toBe('interrupted')
+    expect(f.archiveSession).not.toHaveBeenCalled()
+  })
+
+  it('单个归档暂时无法恢复时，其他会话的待投递结果仍会重试', async () => {
+    const f = setup()
+    f.conversations.set('conversation', { ...f.conversation, archivedAt: new Date().toISOString(), archivePending: true })
+    f.service.recoverArchive = vi.fn().mockRejectedValueOnce(new Error('归档记录写入失败'))
+    const { task } = f.ended('other', 1)
+    task.delivery = { state: 'pending', attempts: 0 }
+    await f.service.recoverDeliveries()
+    expect(f.service.deliverPendingTask).toHaveBeenCalledExactlyOnceWith('other')
+    expect(f.service.hostCtx.logger.warn).toHaveBeenCalledOnce()
+  })
+
+  it('看板和日程写入都校验访问范围，受限子会话的历史来源和待办也不返回', async () => {
+    const f = setup()
+    f.tables.schedules.set('todo', { id: 'todo', conversationId: 'conversation', parentSessionId: 'lead', status: 'pending' })
+    f.allows.mockImplementation(({ id }) => id === 'lead')
+    const request = { parentSessionId: 'lead' }
+    expect(await f.service.snapshot(request)).toEqual({ conversations: [], tasks: [], schedules: [] })
+    await expect(f.service.setScheduleStatus({ scheduleId: 'todo', status: 'done' })).rejects.toThrow('无法访问')
+    expect(f.tables.schedules.get('todo').status).toBe('pending')
+    f.allows.mockReturnValue(false)
+    await expect(f.service.snapshot(request)).rejects.toThrow('无法访问')
+  })
+
+  it.each([true, false])('启动时按原生归档状态 %s 收尾，未提交的恢复正常中断流程', async committed => {
+    const f = setup()
+    f.conversations.set('conversation', { ...f.conversation, archivedAt: new Date().toISOString(), archivePending: true })
+    if (committed) f.archivedSessionIds.push('worker')
+    await f.service.recoverRuntimeState()
+    const conv = f.conversations.get('conversation')!
+    expect(!!conv.archivedAt).toBe(committed)
+    expect(conv.archivePending).toBeUndefined()
+    expect(f.tasks.get('task')?.status).toBe('interrupted')
+    expect(f.archiveSession).not.toHaveBeenCalled()
+  })
+
+  it('只用末次任务结束时间，按近到远列出全部候选并在提交前重验，维护不能强停', async () => {
+    const f = setup()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+    try {
+      f.ended('old', 60)
+      f.ended('recent', 16)
+      f.ended('boundary', 15)
+      f.ended('changed', 17)
+      f.ended('missing', 80).task.endedAt = undefined
+      f.ended('outbox', 30)
+      f.tasks.set('outbox', { ...f.tasks.get('outbox')!, delivery: { state: 'pending', attempts: 0 } })
+      f.ended('todo', 30)
+      f.tables.schedules.set('todo', { conversationId: 'todo', status: 'pending' })
+      for (const status of ['active', 'paused']) {
+        f.ended(status, 22)
+        f.scheduled.set(status, status)
+      }
+      for (const status of ['paused', 'input_required', 'running', 'queued'] as const) {
+        const { task } = f.ended('live-' + status, 70)
+        f.tasks.set(task.id, { ...task, status })
+      }
+      const batch = await f.service.archiveReview()
+      const rows = JSON.parse(batch.text.split('\n')[1])
+      expect(rows.map(row => row.conversationId)).toEqual(['recent', 'changed', 'old'])
+      f.scheduled.set('recent', 'active')
+      f.conversations.get('changed')!.revision++
+      const result = await f.service.archiveBatch('lead', ['conversation', 'recent', 'changed', 'old'], batch)
+      expect(result.archived).toEqual(['old'])
+      expect(result.skipped).toHaveLength(3)
+      expect(f.archiveSession).toHaveBeenCalledExactlyOnceWith('old', { stopActivity: false })
+      f.service.configRefs = { forgetDay: { get: () => 10 } }
+      expect((await f.service.archiveReview()).candidates.has('boundary')).toBe(true)
+    } finally { clock.mockRestore() }
+  })
+})
+
 describe('Worker 轮次结束结算', () => {
   it('只有已暂停任务在重启后保留活动任务和续接凭据，并补齐会话状态', async () => {
     const f = harness()

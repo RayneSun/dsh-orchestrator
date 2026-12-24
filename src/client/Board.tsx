@@ -7,12 +7,15 @@ import { ScheduleList } from './schedule-list.tsx'
 import { SchedulePane } from './schedule-pane.tsx'
 import { LatestTask, ProgressSummary, TagChip, ModelCredit, taskStatusLabels, shortTime, TaskTime } from './board/latest-task.tsx'
 import { pausedTarget, timeline, type Question, type Conversation } from './board/projection.ts'
-import { ArtifactCard, type Resources } from './board/resources.tsx'
+import { ArchiveButton, ArchiveDialog } from './board/archive.tsx'
+import { ArtifactCard, type FileSource, type Resources } from './board/resources.tsx'
 import { useBoard, type Feed } from './board/use-board.ts'
 import type { BoardView, View } from './navigation.ts'
 
 type BoardProps = Feed & {
-  orchestrator: { setScheduleStatus(request: Parameters<OrchestratorClient['setScheduleStatus']>[0]): Promise<{ok: boolean; error?: { message?: string }}> }
+  orchestrator: {
+    [K in 'setScheduleStatus' | 'archiveConversation']: (request: Parameters<OrchestratorClient[K]>[0]) => Promise<{ ok: boolean; error?: { message?: string } }>
+  }
   view: View
   visible?: boolean
   state: BoardView
@@ -41,6 +44,7 @@ export function Board(props: BoardProps) {
   const { data, error, refresh } = useBoard(props)
   const today = useToday()
   const rows = useMemo(() => timeline(data?.rows ?? [], today), [data, today])
+  const [archive, setArchive] = useState<Conversation>()
   const [questionDialog, setQuestionDialog] = useState<Dialog>()
   const questionDialogId = useRef(0)
   const [answered, setAnswered] = useState<Question>()
@@ -113,7 +117,7 @@ export function Board(props: BoardProps) {
     if (target) void openChild(target)
   }, [answered, data, view, visible])
 
-  const file = (conv: Conversation | undefined, path: string, label?: string) =>
+  const file = (conv: FileSource | undefined, path: string, label?: string) =>
     <ArtifactCard key={path} path={path} label={label} run={async action => {
       if (!conv) return showToast('找不到来源子会话')
       try {
@@ -122,7 +126,7 @@ export function Board(props: BoardProps) {
       } catch (err) { showToast(err instanceof Error ? err.message : '文件操作失败') }
     }} />
   const scheduleProps = {
-    renderAttachment: (s: ScheduleSnapshot, path: string, label?: string) => file(data?.conversations.get(s.conversationId), path, label),
+    renderAttachment: (s: ScheduleSnapshot, path: string, label?: string) => file(data?.conversations.get(s.conversationId) ?? data?.archived.get(s.conversationId), path, label),
     showToast,
   }
   // 用户画勾/取消日程：走 RPC 持久化后立刻刷新看板（用户/Worker 双向同步同一张表）。
@@ -153,6 +157,17 @@ export function Board(props: BoardProps) {
 
   return <div ref={board} className="dsho-board" onScroll={rememberPosition}>
     {dialog}
+    {archive && <ArchiveDialog conv={archive} onClose={() => setArchive(undefined)}
+      onConfirm={async () => {
+        const result = await orchestrator.archiveConversation({
+          parentSessionId: props.sessionId, conversationId: archive.id, revision: archive.revision,
+        })
+        if (!result.ok) throw new Error(result.error?.message || '归档失败，请重试')
+        state.collapsed.delete(archive.id)
+        setArchive(undefined)
+        showToast('会话已归档')
+        void refresh.current?.()
+      }} />}
     {error && <p role="alert" className="dsho-error">{error} <button type="button" onClick={() => void refresh.current?.()}>重试</button></p>}
     {!error && !data && <p className="dsho-empty">正在加载…</p>}
     {data && view === 'sched' && <SchedulePane dates={state} schedules={data.schedules} onToggle={toggleSchedule} {...scheduleProps} />}
@@ -178,26 +193,26 @@ export function Board(props: BoardProps) {
               <span className={'dsho-badge dsho-badge-' + status}>{taskStatusLabels[status] ?? convStateLabels[status]}</span>
             </button>
             <button type="button" className="dsho-open" onClick={() => void openChild(conv)}>打开子会话</button>
+            <ArchiveButton onClick={() => { clearAnswer(); setArchive(conv) }} />
           </header>
-          {active && latest && <ProgressSummary task={latest} />}
+          {(pending.length > 0 || (active && latest)) && <div className="dsho-activity">
+            {pending.length ? pending.map(question => <button key={question.requestId} type="button"
+              className="dsho-askEntry" onClick={() => {
+                clearAnswer()
+                const id = ++questionDialogId.current
+                setQuestionDialog(current => current ?? { id, question, open: true })
+              }}>
+              <span className="dsho-askIcon" aria-hidden>?</span>
+              <span><b>待你回答</b><small title={question.title}>{question.title}</small></span>
+              <span>打开</span>
+            </button>) : latest && <ProgressSummary task={latest} />}
+          </div>}
           {paused && <div className="dsho-pause">
             <b>{latest?.pause?.reason || '等待你处理'}</b>
             <p>{latest?.pause?.instruction || '在原会话中处理，发送消息后将继续。'}</p>
           </div>}
-          {/* 折叠态也恒显：问题卡 + 用户待办（会话头之下、任务区之外） */}
-          {pending.map(question => <button key={question.requestId} type="button"
-            className="dsho-ask dsho-askEntry" onClick={() => {
-              clearAnswer()
-              const id = ++questionDialogId.current
-              setQuestionDialog(current => current ?? { id, question, open: true })
-            }}>
-            <span className="dsho-askIcon" aria-hidden>?</span>
-            <span><b>待你回答</b><small title={question.title}>{question.title}</small></span>
-            <span>打开</span>
-          </button>)}
-
           {!!items.length && <ScheduleList schedules={items} onToggle={toggleSchedule} {...scheduleProps} />}
-          {!collapsed && (latest ? <LatestTask key={latest.id} task={latest} interaction={interaction}
+          {!collapsed && (latest ? <LatestTask key={latest.id} task={latest} status={status} interaction={interaction}
             file={path => file(conv, path)} display={() => {
               try { resources.display(conv, latest) } catch { showToast('卡片暂时无法打开，请在子会话中查看') }
             }} /> : <p className="dsho-empty">尚无任务详情 <button type="button" onClick={() => void refresh.current?.()}>刷新</button></p>)}

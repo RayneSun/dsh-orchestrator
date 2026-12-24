@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createConversation, createTask } from '../src/types.ts'
 import {
-  activateConversation, statusConcludesTurn, appendOutlineSubject, classifyWorkerTurnEnd,
+  activateConversation, appendOutlineSubject, classifyWorkerTurnEnd,
   failConversation, interruptTaskForRevision, reviseConversation, canTransition, failTask, interruptTaskAfterRestart,
   isTerminal, settleConversation, transitionTask,
 } from '../src/state-machine.ts'
@@ -78,17 +78,6 @@ describe('任务状态机', () => {
     next = appendOutlineSubject(next, '查酒店')
     expect(next.outline.summary).toBe('查机票｜查天气｜查酒店')
     expect(next.revision).toBe(conv.revision + 4)
-  })
-})
-
-describe('statusConcludesTurn', () => {
-  it('仅 completed 和 failed 结束本轮', () => {
-    for (const status of ['completed', 'failed'] as const) {
-      expect(statusConcludesTurn(status)).toBe(true)
-    }
-    for (const status of ['running', 'input_required', 'input_required_answered', 'interrupted', undefined]) {
-      expect(statusConcludesTurn(status)).toBe(false)
-    }
   })
 })
 

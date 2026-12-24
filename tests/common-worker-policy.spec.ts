@@ -91,9 +91,14 @@ describe('通用执行白名单', () => {
       Object.assign(f.agent, { session })
       f.register('skill', f.presetScope.ctx)
       const modelSelection = { provider: 'test', model: 'test' }
-      const step = (turn: number) => f.agent.ctx.waterfall('agent/pre-step', {
-        agent: f.agent, turn, step: 1, signal, messages: [], modelSelection,
-      }, async () => ({ kind: 'enter' as const, messages: [] }))
+      const step = async (turn: number) => {
+        const decision = await f.agent.ctx.waterfall('agent/pre-step', {
+          agent: f.agent, turn, step: 1, signal, messages: [], modelSelection,
+        }, async () => ({ kind: 'enter' as const, messages: [] }))
+        session.append('step/start', { turn, step: 1 })
+        await Promise.resolve()
+        return decision
+      }
       const prior = { name: 'interaction:genui', text: '旧的内置 GenUI 说明' }
       session.append('user/message', createUserMessage({
         source: { kind: 'runtime-context', form: 'snapshot', sections: [prior] } as unknown as

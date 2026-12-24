@@ -1,4 +1,5 @@
-import { NAVI_NAME } from '../identity.ts'
+import { DEFAULT_FORGET_DAY } from '../types.ts'
+import { NAVI_ENGLISH_NAME, NAVI_NAME } from '../identity.ts'
 import React from 'react'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import * as clientStore from '@deepseek-ai/dsh-client-store'
@@ -16,7 +17,7 @@ import type { CapabilityCatalog } from '../remote.ts'
 const HOST_NAMESPACE = 'may-dsh-orchestrator'
 const SETTINGS_ID = '@cmjt/dsh-orchestrator/settings'
 
-const SUMMARY = '配置长期记忆、能力模块、通用执行默认模型和结果通知。'
+const SUMMARY = '配置长期记忆、能力模块、通用执行默认模型、会话归档和结果通知。'
 const MODEL_HINT = '默认模型只用于新建 Worker；留空则继承主会话。已有 Worker 保持原模型，失效时才按此顺序重选。'
 const DELIVERY_HINT = '选择哪些结果需要通知主会话。静默任务仅在看板显示。'
 const MEMORY_LABEL = '长期记忆'
@@ -80,6 +81,15 @@ class SettingsCardController {
     this.section = new primitives.SettingsFormModel(scope, [
       ...STATUS_FIELDS.map(({ field }) => boolField(field)),
       ...MODEL_FIELDS.map(field => textField(field)),
+      {
+        field: 'forgetDay',
+        format: (value: unknown) => String(value ?? DEFAULT_FORGET_DAY),
+        parse: (text = '') => {
+          if (!text.trim()) return { kind: 'clear' }
+          const value = Number(text)
+          return Number.isSafeInteger(value) && value > 0 ? { kind: 'set', value } : undefined
+        },
+      },
     ])
     this.store = clientStore.createSnapshotStore(this.projection())
     this.unsubscribe = this.section.bind(() => this.projection()).subscribe(() => this.publish())
@@ -89,7 +99,7 @@ class SettingsCardController {
     const shell = this.section.shell()
     const config = this.scope.getSnapshot().value
     const fields: Record<string, unknown> = {}
-    for (const field of [...STATUS_FIELDS.map(item => item.field), ...MODEL_FIELDS]) fields[field] = this.section.field(field)
+    for (const field of [...STATUS_FIELDS.map(item => item.field), ...MODEL_FIELDS, 'forgetDay']) fields[field] = this.section.field(field)
     return {
       available: shell.available,
       writable: shell.writable,
@@ -258,6 +268,20 @@ function SettingsCard(props: any): React.ReactElement {
         <div className="dsho-settings-general">
           <ModelSelectionFields {...props} state={state} disabled={disabled} />
           <fieldset className="dsho-settings-section" disabled={disabled}>
+            <div className="dsho-settings-heading"><div>
+              <h3>会话归档</h3>
+              <p>「断舍离」每周审阅最后一次任务结束超过指定天数的子会话，按内容判断是否归档。归档后无法恢复。</p>
+            </div></div>
+            <div className="dsho-settings-grid">
+              <label>候选天数<small>默认 {DEFAULT_FORGET_DAY} 天</small>
+                <input type="number" min="1" step="1" placeholder={String(DEFAULT_FORGET_DAY)}
+                  value={state.forgetDay.text} aria-invalid={state.forgetDay.invalid}
+                  onChange={e => props.edit('forgetDay', e.currentTarget.value)} />
+              </label>
+            </div>
+            {state.forgetDay.invalid && <p className="dsho-settings-error" role="alert">请输入正整数。</p>}
+          </fieldset>
+          <fieldset className="dsho-settings-section" disabled={disabled}>
             <div className="dsho-settings-heading"><div><h3>结果通知</h3><p>{DELIVERY_HINT}</p></div></div>
             <div className="dsho-settings-notifications">
               {STATUS_FIELDS.map(({ field, label }) => (
@@ -306,7 +330,7 @@ export function registerSettingsCard(ctx: any): void {
         name: 'plugins.item',
         id: SETTINGS_ID,
         order: 26,
-        label: () => `${NAVI_NAME}·设置`,
+        label: () => `${NAVI_NAME}(${NAVI_ENGLISH_NAME})`,
         inject: () => controller.inject(),
       }, SettingsCard),
     )),

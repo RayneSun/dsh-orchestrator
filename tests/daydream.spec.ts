@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { Daydream } from '../src/memory/daydream.ts'
+import { WeeklyMaintenance } from '../src/weekly-maintenance.ts'
 import { legacyDaydreamPreset } from '../src/memory/names.ts'
 import { LEAD_PRESET } from '../src/workers/catalog.ts'
 
@@ -59,7 +59,7 @@ async function fixture() {
     }),
   } as unknown as Context
   const start = async () => {
-    const daydream = new Daydream(host, profile, () => enabled)
+    const daydream = new WeeklyMaintenance(host, profile, 'daydream', () => enabled)
     daydream.start()
     await daydream.refresh()
     expect(warn).not.toHaveBeenCalled()
@@ -70,8 +70,24 @@ async function fixture() {
     await mkdir(directory, { recursive: true })
     await writeFile(join(directory, 'registration.json'), JSON.stringify(receipt))
   }
-  return { start, tasks, sessions, schedule, directory, save, setEnabled: (next: boolean) => { enabled = next } }
+  return { host, profile, start, tasks, sessions, schedule, directory, save, setEnabled: (next: boolean) => { enabled = next } }
 }
+
+it('断舍离独立登记每周任务，重启复用同一个预约会话', async () => {
+  const f = await fixture()
+  for (let i = 0; i < 2; i++) {
+    const job = new WeeklyMaintenance(f.host, f.profile, 'declutter')
+    job.start()
+    await job.refresh()
+    expect(await job.admits('daydream-id', daydreamSessionId)).toBe(true)
+    expect(job.workspace).toBe(join(f.profile, 'data', 'dsh-orchestrator', 'declutter', 'workspace'))
+  }
+  expect(f.schedule.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    title: '断舍离', prompt: expect.stringContaining('orchestrator_archive'),
+    timing: { kind: 'cron', cron: { expression: '0 14 * * 5', time_zone: expect.any(String) } },
+    target: expect.objectContaining({ kind: 'new_once' }),
+  }))
+})
 
 describe('白日梦原生任务', () => {
   it('只登记一次，并保留用户删除的决定', async () => {

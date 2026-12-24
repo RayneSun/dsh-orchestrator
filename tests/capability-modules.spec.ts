@@ -128,6 +128,8 @@ targets:
       const assembly = await f.ctx.systemPrompt.assemble({ ...context, toolStep })
       await agent.ctx.waterfall('agent/pre-step', { agent, turn, step: 1, signal, messages: [], modelSelection },
         async () => ({ kind: 'enter' as const, messages: [] }))
+      agent.session.append('step/start', { turn, step: 1 })
+      await Promise.resolve()
       return {
         sections: assembly.sections.filter(section => section.text),
         tools: assembly.tools.map(tool => tool.name),

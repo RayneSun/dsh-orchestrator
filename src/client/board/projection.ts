@@ -18,7 +18,11 @@ export function indexSnapshot(snapshot: Snapshot, lead: string) {
 function buildIndex(snapshot: Snapshot, lead: string) {
   const conversations = new Map(snapshot.conversations.filter(c => c.parentSessionId === lead).map(c => [c.id, c]))
   const tasks = new Map(snapshot.tasks.filter(t => t.parentSessionId === lead).map(t => [t.id, t]))
-  const sources = new Map<string, Conversation | null>()
+  const archived = new Map(snapshot.archivedSources?.filter(c => c.parentSessionId === lead).map(c => [c.id, c]))
+  const sources = new Map<string, Conversation | NonNullable<Snapshot['archivedSources']>[number] | null>()
+  for (const conv of archived.values()) {
+    for (const id of conv.messageIds) sources.set(id, sources.has(id) ? null : conv)
+  }
   for (const task of tasks.values()) {
     if (task.delivery?.state === 'delivered' && task.delivery.messageId) {
       const conv = conversations.get(task.conversationId)
@@ -46,7 +50,7 @@ function buildIndex(snapshot: Snapshot, lead: string) {
       scheduled: items.some(s => s.status === 'pending'), updated: Date.parse(latest?.updatedAt ?? conv.updatedAt) }
   }).sort((a, b) => a.priority - b.priority || Number(b.scheduled) - Number(a.scheduled)
     || b.updated - a.updated || a.conv.id.localeCompare(b.conv.id))
-  return { lead, conversations, tasks, sources, schedules, rows }
+  return { lead, conversations, tasks, archived, sources, schedules, rows }
 }
 
 export function pausedTarget(data: ReturnType<typeof indexSnapshot>, question: Question) {

@@ -13,7 +13,7 @@ import { SCHEDULE_KIND, createNavigation, type Navigation } from './navigation.t
 import { PresentedDownload, createResources, DISPLAY_KIND } from './board/resources.tsx'
 import { useBoard } from './board/use-board.ts'
 import { LeadMark } from './lead-mark.tsx'
-import { installPresetRedirect } from './preset-redirect.tsx'
+import { installLeadSurfaces } from './lead-surfaces.tsx'
 import { installCitations } from './delivery-source.tsx'
 
 const PLUGIN_ID = '@cmjt/dsh-orchestrator'
@@ -35,14 +35,17 @@ function useSessionPreset({ sessionId, useSessions }: {
 
 function Launcher({ children, wide, navigation }: {children: React.ReactNode; wide: boolean; navigation: Navigation}) {
   const [error, setError] = useState('')
+  const [opening, setOpening] = useState(false)
   return <div className="dsho-launcher" data-wide={wide}>
     {children}
-    <button type="button" aria-label={NAVI_NAME} title={error || NAVI_NAME} onClick={async () => {
+    <button type="button" aria-label={NAVI_NAME} aria-busy={opening} disabled={opening} title={error || NAVI_NAME} onClick={async () => {
       setError('')
+      setOpening(true)
       try { await navigation.openLead() } catch (e) { setError(e instanceof Error ? e.message : NAVI_OPEN_ERROR) }
+      finally { setOpening(false) }
     }}>
       <LeadMark />
-      {wide && NAVI_NAME}
+      {wide && (opening ? '正在打开…' : NAVI_NAME)}
     </button>
     {error && <small role="alert">{error}</small>}
   </div>
@@ -151,12 +154,17 @@ function registerUi(ctx: any): void {
     DisplayView: client.DisplayView, LegacyCardView: client.LegacyCardView }
   const navigation = createNavigation(ctx)
   ctx.provide('orchestratorNavigation', { mode: navigation.mode })
-  ctx.effect(() => navigation.dispose)
+  ctx.effect(() => {
+    navigation.start()
+    const off = ctx.remote.$on('commands/change', navigation.readBinding)
+    const reset = ctx.on('connection/reset', navigation.readBinding)
+    return () => { off(); reset(); navigation.dispose() }
+  })
   registerMemoryToolRow(ctx)
   const common = (sessionId: string) => ({ sessionId, orchestrator, remoteEvents: ctx.remote, navigation, sidebarRight: ctx.sidebarRight })
   const slot = (name: string, options: object, component: React.ComponentType<any>) =>
     ctx.effect(() => ctx.slots.inject(name, () => ctx.slots.register({ name, ...options }, component)))
-  ctx.effect(() => installPresetRedirect(ctx.slots, navigation, useSessionPreset))
+  ctx.effect(() => installLeadSurfaces(ctx.slots, navigation.binding, useSessionPreset))
   slot('deliverables.file.actions', { id: PLUGIN_ID + '/download' }, props =>
     useSessionPreset(props) === LEAD_PRESET ? <PresentedDownload {...props} ctx={ctx} /> : null)
   slot('conversation.header.leading', { id: PLUGIN_ID + '/leading', priority: 1 },

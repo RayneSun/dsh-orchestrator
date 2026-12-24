@@ -3,6 +3,7 @@ import type { ComponentType } from 'react'
 type Entry = {
   module: string
   locale?: string
+  children?: unknown
   options: { id?: string; key?: string; priority?: number }
   component: ComponentType<any>
   inject?: (...args: any[]) => any
@@ -34,9 +35,16 @@ export function shadowNative(slots: any, name: string, owner: string, cell: { id
       release()
       const components = next.map(wrap)
       if (components.some(component => !component)) return
-      releases = next.map((entry, i) => slots.register({
-        name, ...entry.options, locale: entry.locale, inject: entry.inject, priority: -1,
-      }, components[i]))
+      releases = next.map((entry, i) => {
+        const component = components[i]!
+        if (!entry.children && !cell.id) return slots.register({
+          name, ...entry.options, locale: entry.locale, inject: entry.inject, priority: -1,
+        }, component)
+        // RC3 列表会渲染所有同 ID 项，子槽位也只能声明一次。这两类原位替换组件。
+        const original = entry.component
+        entry.component = component
+        return () => { if (entry.component === component) entry.component = original }
+      })
     }
     sync()
     const off = slots.subscribe(name, sync)

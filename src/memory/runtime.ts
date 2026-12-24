@@ -6,9 +6,9 @@ import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { MEMORY_SKILL_DIRECTORY } from '../messages.ts'
-import { parseScheduledTurn } from '../native-schedules.ts'
+import { maintenanceScheduleId } from '../native-schedules.ts'
 import { memoryContext } from './context.ts'
-import { Daydream } from './daydream.ts'
+import { WeeklyMaintenance } from '../weekly-maintenance.ts'
 import { parseEntry } from './frontmatter.ts'
 import { installMemoryHistory } from './history.ts'
 import { prepareMemoryRoot } from './migration.ts'
@@ -77,11 +77,11 @@ export class MemoryRuntime {
   readonly evolvedSkills = new HippocampusSkills(() => this.activeStore()?.root)
   private readonly changes = new Set<() => void>()
   private readonly readTool = createMemoryReadTool(() => this.activeStore())
-  private readonly daydream: Daydream
+  private readonly daydream: WeeklyMaintenance
 
   private constructor(private readonly host: Context, private readonly profile: Profile,
     private readonly enabled: () => boolean, private readonly directory?: string) {
-    this.daydream = new Daydream(host, profile.dir, () => this.available())
+    this.daydream = new WeeklyMaintenance(host, profile.dir, 'daydream', () => this.available())
   }
 
   private activeStore() { return this.enabled() ? this.store : undefined }
@@ -89,7 +89,7 @@ export class MemoryRuntime {
   available() { return !!this.activeStore() }
 
   isDaydreamWorkspace(session: Agent['session'] | undefined): boolean {
-    return session?.header.cwd === this.daydream.workspace
+    return this.isDaydreamPath(session?.header.cwd)
   }
 
   skills() { return this.available() ? [this.skill] : [] }
@@ -130,6 +130,10 @@ export class MemoryRuntime {
       if (preset === LEAD_PRESET || preset === WORKER_PRESET || preset === 'standard') return preset
     }, () => this.historyRoot()), 'orchestrator: memory context history')
   }
+
+  isDaydreamPath(cwd?: string) { return cwd === this.daydream.workspace }
+
+  get daydreamSessionId() { return this.daydream.sessionId }
 
   startDaydream() { this.daydream.start() }
 
@@ -199,8 +203,8 @@ export class MemoryRuntime {
       if (!this.available() || agent.session.header.cwd !== this.daydream.workspace) return { kind: 'reject' }
       if (step === 1) {
         admittedTurn = undefined
-        const ids = decision.messages.flatMap(message => parseScheduledTurn(message, '')?.scheduleIds ?? [])
-        if (ids.length !== 1 || !await this.daydream.admits(ids[0], agent.session.id)) return { kind: 'reject' }
+        const id = maintenanceScheduleId(decision.messages)
+        if (!id || !await this.daydream.admits(id, agent.session.id)) return { kind: 'reject' }
         try { await mkdir(backupFor(turn), { recursive: true, mode: 0o700 }) }
         catch (error) {
           this.host.logger.warn(`Orchestrator: 白日梦无法创建回滚目录：${String(error)}`)

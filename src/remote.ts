@@ -4,6 +4,11 @@ import { snapshotResultSchema } from './types.ts'
 import { capabilityModuleSchema, capabilityToolName, moduleRoles } from './workers/modules.ts'
 export { snapshotResultSchema } from './types.ts'
 
+const leadBindingRequestSchema = z.strictObject({})
+const leadBindingResultSchema = z.strictObject({ sessionId: z.string().min(1).nullable() })
+export type LeadBindingRequest = z.input<typeof leadBindingRequestSchema>
+
+// 接受旧 Web 客户端携带的 workspaceId，绑定由 Host 独立决定。
 const openLeadRequestSchema = z.strictObject({ workspaceId: z.string().min(1).optional() })
 const openLeadResultSchema = z.strictObject({ sessionId: z.string().min(1) })
 export type OpenLeadRequest = z.input<typeof openLeadRequestSchema>
@@ -12,13 +17,17 @@ export const snapshotRequestSchema = z.object({
   parentSessionId: z.string().min(1),
 }).strict()
 
+const archiveConversationRequestSchema = z.strictObject({
+  parentSessionId: z.string().min(1),
+  conversationId: z.string().min(1),
+  revision: z.number().int().nonnegative(),
+})
+export type ArchiveConversationRequest = z.input<typeof archiveConversationRequestSchema>
+const mutationResultSchema = z.strictObject({ ok: z.literal(true) })
+
 export const setScheduleStatusRequestSchema = z.object({
   scheduleId: z.string().min(1),
   status: z.enum(['pending', 'done']),
-}).strict()
-
-export const setScheduleStatusResultSchema = z.object({
-  ok: z.literal(true),
 }).strict()
 
 export const checkWorkerToolsRequestSchema = z.object({
@@ -42,9 +51,11 @@ export type CapabilityCatalogRequest = z.input<typeof capabilityCatalogRequestSc
 export type CapabilityCatalog = z.output<typeof capabilityCatalogSchema>
 
 export interface OrchestratorClient {
+  leadBinding(request: LeadBindingRequest): Promise<z.infer<typeof leadBindingResultSchema>>
   openLead(request: OpenLeadRequest): Promise<z.infer<typeof openLeadResultSchema>>
   snapshot(request: SnapshotRequest): Promise<Snapshot>
-  setScheduleStatus(request: SetScheduleStatusRequest): Promise<z.infer<typeof setScheduleStatusResultSchema>>
+  archiveConversation(request: ArchiveConversationRequest): Promise<z.infer<typeof mutationResultSchema>>
+  setScheduleStatus(request: SetScheduleStatusRequest): Promise<z.infer<typeof mutationResultSchema>>
   checkWorkerTools(request: CheckWorkerToolsRequest): Promise<CheckWorkerToolsResult>
   capabilityCatalog(request: CapabilityCatalogRequest): Promise<CapabilityCatalog>
 }
@@ -81,9 +92,11 @@ function buildDescriptor<Method extends string>(id: string, method: Method, requ
 export const TYPERT_REMOTE = {
   package: PACKAGE,
   descriptors: [
+    buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/leadBinding', 'leadBinding', 'LeadBindingRequest', leadBindingRequestSchema, leadBindingResultSchema),
     buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/openLead', 'openLead', 'OpenLeadRequest', openLeadRequestSchema, openLeadResultSchema),
     buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/snapshot', 'snapshot', 'SnapshotRequest', snapshotRequestSchema, snapshotResultSchema),
-    buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/setScheduleStatus', 'setScheduleStatus', 'SetScheduleStatusRequest', setScheduleStatusRequestSchema, setScheduleStatusResultSchema),
+    buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/archiveConversation', 'archiveConversation', 'ArchiveConversationRequest', archiveConversationRequestSchema, mutationResultSchema),
+    buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/setScheduleStatus', 'setScheduleStatus', 'SetScheduleStatusRequest', setScheduleStatusRequestSchema, mutationResultSchema),
     buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/checkWorkerTools', 'checkWorkerTools', 'CheckWorkerToolsRequest', checkWorkerToolsRequestSchema, checkWorkerToolsResultSchema),
     buildDescriptor('@cmjt/dsh-orchestrator#orchestrator/capabilityCatalog', 'capabilityCatalog', 'CapabilityCatalogRequest', capabilityCatalogRequestSchema, capabilityCatalogSchema),
   ],

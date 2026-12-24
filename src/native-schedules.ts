@@ -24,6 +24,13 @@ function uniqueIds(values: unknown[]): string[] {
   return [...new Set(values.map(nonEmpty).filter((value): value is string => Boolean(value)))]
 }
 
+/** 维护轮次只接收单独投递的原生日程，不能夹带真人输入或其他任务。 */
+export function maintenanceScheduleId(messages: readonly unknown[]) {
+  if (messages.length !== 1) return
+  const ids = parseScheduledTurn(messages[0], '')?.scheduleIds
+  if (ids?.length === 1) return ids[0]
+}
+
 /** 解析 DSH 单次/批量定时消息；source.kind=schedule 但结构不合法时返回 undefined。 */
 export function parseScheduledTurn(message: unknown, receivedAt: string): ScheduledTurnContext | undefined {
   const source = (message as { source?: { kind?: unknown } } | null | undefined)?.source

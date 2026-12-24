@@ -45,7 +45,10 @@ function harness(initialTasks: TaskRecord[] = [doneTask('task-a', ['schedule-a']
       put: async (id: string, value: never) => { tables[name].set(id, value) },
     }) },
     hostCtx: {
-      get: (name: string) => name === 'schedule' ? { catalog: scheduleCatalog } : undefined,
+      get: (name: string) => {
+        if (name === 'remoteAccess') return { allows: () => true }
+        if (name === 'schedule') return { catalog: scheduleCatalog }
+      },
       logger: { warn: vi.fn(), info: vi.fn() },
     },
     workerCatalog: new WorkerCatalog(), activeScheduleIds: new Map(),
@@ -155,7 +158,7 @@ describe('看板定时标记投影', () => {
       { id: 'schedule-b', status: 'paused', target: { kind: 'session', sessionId: 'worker' } },
       { id: 'schedule-b', status: 'active', target: { kind: 'new' } }])
     await fixture.call('syncScheduleMarks')
-    let snapshot = fixture.call('snapshotFor', 'lead')
+    let snapshot = await fixture.service.snapshot({ parentSessionId: 'lead' })
     expect(snapshot.conversations[0].hasActiveSchedule).toBe(true)
     expect(snapshot.tasks.find((task: TaskRecord) => task.id === 'task-a')?.hasActiveSchedule).toBe(true)
     expect(snapshot.tasks.find((task: TaskRecord) => task.id === 'task-b')?.hasActiveSchedule).toBe(false)
@@ -163,7 +166,7 @@ describe('看板定时标记投影', () => {
 
     fixture.scheduleCatalog.mockResolvedValue([])
     await fixture.call('syncScheduleMarks')
-    snapshot = fixture.call('snapshotFor', 'lead')
+    snapshot = await fixture.service.snapshot({ parentSessionId: 'lead' })
     expect(snapshot.conversations[0].hasActiveSchedule).toBe(false)
     expect(snapshot.tasks.find((task: TaskRecord) => task.id === 'task-a')?.hasActiveSchedule).toBe(false)
   })

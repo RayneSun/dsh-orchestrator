@@ -1,4 +1,7 @@
 import { interactionFixture } from './helpers/interaction.ts'
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createSystemMessage, createUserMessage, LlmAdapter, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { WorkerCatalog, WORKER_PRESET } from '../src/workers/catalog.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -17,34 +20,38 @@ import * as presentTools from '@deepseek-ai/dsh-tool-present'
 import { leadCapabilities } from '../src/capabilities.ts'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { StreamChunk, ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { StreamChunk, ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { AgentToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { installSkillHistoryPolicy } from '../src/workers/common-policy.ts'
 import type { ModuleDocument } from '../src/workers/modules.ts'
-import { activateConversation } from '../src/state-machine.ts'
-import { createConversation, createTask, type TaskRecord } from '../src/types.ts'
+import { activateConversation, transitionTask } from '../src/state-machine.ts'
+import { createConversation, createTask, type ScheduleRecord, type TaskRecord } from '../src/types.ts'
 import { taskPausedEvent } from '../src/interaction.ts'
 
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await dispose() })
 
-it('子会话刚结束即收到真人消息时，在首轮捕获前恢复四个工具并结算原任务', async () => {
+it('通用子会话恢复暂停任务，只有有效状态上报创建新任务，终态交付文件且不结束对话', async () => {
   const f = await agentSurface()
   cleanup.push(f.dispose)
+  const workspace = await mkdtemp(join(tmpdir(), 'navi-worker-report-'))
+  cleanup.push(() => rm(workspace, { recursive: true, force: true }))
+  await writeFile(join(workspace, 'report.md'), '汇报')
   const { core, requests, updates } = interactionFixture()
   const worker = f.agent
   const childId = worker.session.id
   Object.assign(worker.session.header, { agentPreset: WORKER_PRESET })
   const conv = activateConversation(createConversation({
-    id: 'conv', childSessionId: childId, parentSessionId: 'main', title: '季度汇报', workspaceDir: '/tmp/project',
+    id: 'conv', childSessionId: childId, parentSessionId: 'main', title: '季度汇报', workspaceDir: workspace,
   }), 'task')
   const task: TaskRecord = { ...createTask({
     id: 'task', parentSessionId: 'main', conversationId: conv.id, predecessorTaskId: null, prompt: '制作汇报', subject: '汇报',
   }), status: 'running' }
   const tasks = new Map([[task.id, task]])
   const conversations = new Map([[conv.id, conv]])
+  const schedules = new Map<string, ScheduleRecord>()
   const pauseWrite = Promise.withResolvers<void>()
   const service = Object.assign(Object.create(OrchestratorService.prototype), {
     chain: Promise.resolve(), ready: Promise.resolve(), installed: new Map(), workerCatalog: new WorkerCatalog(),
@@ -61,11 +68,15 @@ targets:
     tasks: () => ({ get: tasks.get.bind(tasks), entries: tasks.entries.bind(tasks), put: async (id: string, value: TaskRecord) => {
       if (value.status === 'paused') await pauseWrite.promise
       tasks.set(id, value)
-    } }),
-    schedules: () => new Map(), queueScheduleMarkSync: vi.fn(), emitChanged: vi.fn(), deliverPendingTask: vi.fn(),
+    }, delete: async (id: string) => { tasks.delete(id) } }),
+    schedules: () => ({ entries: schedules.entries.bind(schedules), put: async (id: string, value: ScheduleRecord) => { schedules.set(id, value) } }),
+    queueScheduleMarkSync: vi.fn(), emitChanged: vi.fn(), deliverPendingTask: vi.fn(),
     hostCtx: {
       agentPresets: { composedPreset: () => WORKER_PRESET, resolve: async (id: string) => ({ id }) },
-      get: (name: string) => name === 'dshMasterInteraction' ? core : f.ctx.get(name),
+      get: (name: string) => {
+        if (name === 'remoteAccess') return { allows: () => true }
+        return name === 'dshMasterInteraction' ? core : f.ctx.get(name)
+      },
       on: f.ctx.on.bind(f.ctx), logger: { warn: vi.fn() },
     },
   })
@@ -74,7 +85,8 @@ targets:
   const signal = new AbortController().signal
   const scope = agentEvents(f.ctx, worker)
   const event = (type: string, data: object) => service.onWorkerSessionEvent(childId, { type, data })
-  Object.assign(worker.session, { append(type: string, data: object) { event(type, data); return { seq: 1 } } })
+  const append = vi.fn((type: string, data: object) => { event(type, data); return { seq: 1 } })
+  Object.assign(worker.session, { append })
   const submit = createUserMessage({
     source: { kind: 'orchestrator', form: 'notice', summary: '派发' }, content: [{ type: 'text', text: '制作汇报' }],
   })
@@ -100,14 +112,16 @@ targets:
   registry.set(worker, [handoff.name])
   const disposeHandoff = worker.ctx.tools.include(registry)
   cleanup.push(async () => { disposeHandoff() })
-  const runTool = (toolStep: ToolStep, turn: number, name: string, args = '{}') => f.ctx.tools.execute({
-    agent: worker, signal, toolStep, log: { turn, step: 1 },
-    calls: [{ type: 'tool-call', id: `call-${turn}-${name}` as ToolCallId, name, arguments: args }],
+  const runTool = (toolStep: ToolStep, turn: number, name: string, args = '{}', step = 1) => f.ctx.tools.execute({
+    agent: worker, signal, toolStep, log: { turn, step },
+    calls: [{ type: 'tool-call', id: `call-${turn}-${step}-${name}` as ToolCallId, name, arguments: args }],
   })
   const oldTools = ToolStep.capture(f.ctx.tools, worker)
+  const reportingTools = ['task_completed', 'task_failed', 'task_running', 'task_todo']
   expect((await runTool(oldTools, 1, handoff.name)).concluded).toBe(true)
   event('turn/end', { turn: 1, reason: { kind: 'completed' } })
-  expect(f.names().filter(name => name.startsWith('task_'))).toEqual([])
+  expect(f.names().filter(name => name.startsWith('task_'))).toEqual(reportingTools)
+  expect((await runTool(oldTools, 1, 'task_running')).results[0].result.isError).toBe(true)
 
   const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] })
   const reminder = createUserMessage({
@@ -120,7 +134,7 @@ targets:
   const toolStep = ToolStep.capture(f.ctx.tools, worker)
   const assembly = await f.ctx.systemPrompt.assemble({ scope: worker, toolStep })
   expect(assembly.tools.map(tool => tool.name).filter(name => name.startsWith('task_')).sort())
-    .toEqual(['task_completed', 'task_failed', 'task_running', 'task_todo'])
+    .toEqual(reportingTools)
   expect(renderPrompt(assembly)).toContain('# 任务上报')
   expect(tracker.active().id).not.toBe(dispatchExecution.id)
   const preStep = scope.waterfall('agent/pre-step', {
@@ -129,22 +143,107 @@ targets:
   pauseWrite.resolve()
   await expect(preStep).resolves.toMatchObject({ kind: 'enter' })
   expect(conversations.get(conv.id)).toMatchObject({ state: 'paused', activeTaskId: task.id })
-  expect(service.snapshotFor('main').tasks[0]).not.toHaveProperty('pauseSource')
-  expect(service.snapshotFor('main').tasks[0].pauseRequestId).toBe('request')
+  const snapshot = () => service.snapshot({ parentSessionId: 'main' })
+  const pausedTask = (await snapshot()).tasks[0]
+  expect(pausedTask).not.toHaveProperty('pauseSource')
+  expect(pausedTask.pauseRequestId).toBe('request')
   expect(service.deliverPendingTask).not.toHaveBeenCalled()
 
   event('user/message', reminder)
   event('user/message', user)
   await tracker.active().resumeCommit
   expect(tasks.get(task.id)).toMatchObject({ status: 'running', lastResumedAt: expect.any(String) })
-  expect(service.snapshotFor('main').tasks[0]).not.toHaveProperty('pauseRequestId')
+  expect((await snapshot()).tasks[0]).not.toHaveProperty('pauseRequestId')
   expect(conversations.get(conv.id)).toMatchObject({ state: 'running', activeTaskId: task.id })
-  expect(service.managedWorkerWorkspace(worker)).toBe('/tmp/project')
+  expect(service.managedWorkerWorkspace(worker)).toBe(workspace)
   expect(service.emitChanged).toHaveBeenCalledTimes(2)
-  expect((await runTool(oldTools, 2, 'task_running')).results[0].result.isError).toBe(true)
-  expect((await runTool(toolStep, 2, 'task_completed', '{"result":"交付完成"}')).concluded).toBe(true)
+  expect((await runTool(oldTools, 1, 'task_running')).results[0].result.isError).toBe(true)
+  expect(await runTool(toolStep, 2, 'task_completed', '{"result":"交付完成"}')).toMatchObject({ concluded: false })
   expect(tasks.get(task.id)).toMatchObject({ status: 'completed', result: '交付完成' })
   expect(service.deliverPendingTask).toHaveBeenCalledOnce()
+
+  const completed = tasks.get(task.id)
+  event('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  const startTurn = (turn: number, ...messages: UserMessage[]) => {
+    event('turn/start', { turn })
+    for (const message of messages) scope.emit('agent/inbox/claimed', { message, turn })
+    for (const message of messages) event('user/message', message)
+  }
+  const end = async (turn: number) => {
+    event('turn/end', { turn, reason: { kind: 'completed' } })
+    await service.chain
+  }
+  const lastCompleted = conversations.get(conv.id)
+  const changes = service.emitChanged.mock.calls.length
+  startTurn(3, createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '你好' }] }))
+  await end(3)
+  expect(service.emitChanged).toHaveBeenCalledTimes(changes)
+  expect(conversations.get(conv.id)).toEqual(lastCompleted)
+  expect(tasks.size).toBe(1)
+
+  startTurn(4, createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '记录一个待办' }] }))
+  expect((await runTool(toolStep, 4, 'task_todo', '{"create":[{"title":"确认汇报时间"}]}')).results[0].result.isError).toBe(false)
+  await end(4)
+  expect(conversations.get(conv.id)).toEqual(lastCompleted)
+  expect(tasks.size).toBe(1)
+  expect((await snapshot()).schedules).toContainEqual(expect.objectContaining({ title: '确认汇报时间' }))
+
+  const followup = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '再补一页' }] })
+  startTurn(5, followup, user)
+  expect((await runTool(toolStep, 5, 'task_completed', '{"result":"完成","artifacts":["missing.md"]}')).results[0].result.isError).toBe(true)
+  expect(tasks.size).toBe(1)
+  expect(conversations.get(conv.id)).toEqual(lastCompleted)
+  const followupId = tracker.active().origin.taskId
+  expect((await runTool(toolStep, 5, 'task_running', '{"header":"补充汇报","progressNote":"正在补页"}', 2)).results[0].result.isError).toBe(false)
+  expect(await snapshot()).toMatchObject({
+    conversations: [{ id: conv.id, childSessionId: childId, activeTaskId: followupId, state: 'running' }],
+    tasks: expect.arrayContaining([expect.objectContaining({ id: followupId, predecessorTaskId: task.id, silent: true,
+      prompt: '再补一页', status: 'running', progressNote: '正在补页', startedAt: expect.any(String) })]),
+  })
+  expect(tasks.size).toBe(2)
+  expect(tasks.get(task.id)).toEqual(completed)
+  const question = { sessionId: childId, requestId: 'followup-question', rootCallId: 'followup-call', callId: 'followup-call',
+    status: 'pending', card: { title: '补充哪一页？' } }
+  event('tool/call', { turn: 5, callId: question.rootCallId })
+  requests.push(question)
+  await service.syncWorkerQuestions(childId, tracker)
+  expect((await snapshot()).tasks).toContainEqual(expect.objectContaining({ id: followupId, status: 'input_required',
+    pendingRequests: [{ requestId: question.requestId, title: question.card.title }] }))
+  question.status = 'resolved'
+  await service.syncWorkerQuestions(childId, tracker)
+  const completion = '{"result":"已补一页","artifacts":["report.md"]}'
+  for (const step of [3, 4]) {
+    const result = await runTool(toolStep, 5, 'task_completed', completion, step)
+    expect(result.concluded).toBe(false)
+    expect(result.results[0].result.isError).toBe(false)
+  }
+  expect(append.mock.calls.filter(([type]) => type === 'deliverables/presented')).toEqual([
+    ['deliverables/presented', { turn: 5, callId: 'call-5-3-task_completed', files: [{ path: await realpath(join(workspace, 'report.md')) }] }],
+  ])
+  expect(tasks.get(followupId)).toMatchObject({ status: 'completed', result: '已补一页', artifacts: ['report.md'] })
+  expect(tasks.get(followupId)?.delivery).toBeUndefined()
+  expect(service.deliverPendingTask).toHaveBeenCalledOnce()
+  await end(5)
+
+  startTurn(6, followup)
+  const failed = tracker.active().origin.taskId
+  const result = await runTool(toolStep, 6, 'task_failed', '{"error":"缺少原始数据"}')
+  expect(result.concluded).toBe(false)
+  expect(result.results[0].result.isError).toBe(false)
+  expect(tasks.get(failed)).toMatchObject({ status: 'failed', silent: true, error: '缺少原始数据' })
+  expect(tasks.get(failed)?.delivery).toBeUndefined()
+  await end(6)
+  expect(conversations.get(conv.id)).toMatchObject({ lastTaskId: failed, state: 'idle' })
+
+  const next = createTask({ id: 'next', conversationId: conv.id, parentSessionId: 'main', predecessorTaskId: failed,
+    subject: conv.title, prompt: '输出最终稿' })
+  tasks.set(next.id, transitionTask(next, { status: 'running' }))
+  conversations.set(conv.id, activateConversation(conversations.get(conv.id)!, next.id))
+  tracker.enqueue(submit.id, next.id)
+  startTurn(7, user, submit)
+  expect(tracker.active()).toMatchObject({ origin: { taskId: next.id }, entered: true })
+  expect(tracker.active().resumeCommit).toBeUndefined()
+  expect(tasks.size).toBe(4)
 })
 
 async function fixture() {
@@ -225,7 +324,7 @@ describe('真实 DSH Lead 装配', () => {
   it('只暴露固定继承工具与自身编排/提问，晚注册普通工具仍默认隐藏', async () => {
     const f = await fixture()
     await f.service.configurePreset(f.agent)
-    const expected = [...leadToolAllowList(), 'orchestrator_dispatch', 'orchestrator_get', 'request_user_input'].sort()
+    const expected = [...leadToolAllowList(), 'orchestrator_dispatch', 'orchestrator_get', 'orchestrator_archive', 'request_user_input'].sort()
     expect(f.names()).toEqual(expected)
     f.register('third_party_future_tool')
     expect(f.names()).toEqual(expected)
@@ -235,6 +334,58 @@ describe('真实 DSH Lead 装配', () => {
     expect(f.ctx.tools.get('bash', f.agent)).toBeUndefined()
     const assembly = await f.ctx.systemPrompt.assemble({ scope: f.agent })
     expect(assembly.tools.map(tool => tool.name).sort()).toEqual(f.names())
+  })
+
+  it('归档仅接受当前真人轮次，批量 ID 去重且不接收额外授权字段', async () => {
+    const f = await fixture()
+    const events = [{ type: 'turn/start', data: {} }, { type: 'user/message', data: { source: { kind: 'user' } } }]
+    Object.assign(f.agent.session, { snapshotEvents: () => events })
+    f.service.archiveBatch = vi.fn(async () => ({ archived: [], skipped: [] }))
+    await f.service.configurePreset(f.agent)
+    const tool = f.ctx.tools.get('orchestrator_archive', f.agent)!
+    const exec = { agent: f.agent, signal: AbortSignal.timeout(5000) } as ToolRunContext
+    const args = { conversationIds: ['a', 'b', 'a'] }
+    await expect(tool.execute({ ...args, reason: '清理' }, exec)).rejects.toThrow()
+    await tool.execute(args, exec)
+    expect(f.service.archiveBatch).toHaveBeenCalledExactlyOnceWith('lead', ['a', 'b'], undefined, exec.signal)
+    events.push({ type: 'turn/start', data: {} }, { type: 'user/message', data: { source: { kind: 'orchestrator' } } })
+    await expect(tool.execute(args, exec)).rejects.toThrow('仅在用户')
+    expect(f.service.archiveBatch).toHaveBeenCalledOnce()
+  })
+
+  it('断舍离只开放归档工具，仅登记的定时轮次可以取得当轮候选', async () => {
+    const f = await fixture()
+    const signal = AbortSignal.timeout(5000)
+    f.service.declutter = { workspace: '/tmp', admits: async (id: string) => id === 'weekly' }
+    const review = { parentSessionId: 'main', candidates: new Map([['old', 3]]), text: '归档候选 old' }
+    f.service.archiveReview = vi.fn(async () => review)
+    f.service.archiveBatch = vi.fn(async () => ({ archived: ['old'], skipped: [] }))
+    await f.service.configurePreset(f.agent)
+    expect(f.names()).toEqual(['orchestrator_archive'])
+    const tool = f.ctx.tools.get('orchestrator_archive', f.agent)!
+    const exec = { agent: f.agent, signal } as ToolRunContext
+    const run = () => tool.execute({ conversationIds: ['old'] }, exec)
+    const enter = (id: string, turn: number, ...extra: UserMessage[]) => {
+      const messages = [createUserMessage({ source: { kind: 'schedule' } as unknown as Parameters<typeof createUserMessage>[0]['source'], content: [
+        { type: 'text', text: '[SCHEDULE REMINDER]\nschedule_id_json: ' + JSON.stringify(id) },
+      ] }), ...extra]
+      return f.agent.ctx.waterfall('agent/pre-step', {
+        agent: f.agent, messages, turn, step: 1, signal, modelSelection: { provider: 'test', model: 'test' },
+      }, async () => ({ kind: 'enter' as const, messages }))
+    }
+    expect(await enter('other', 1)).toMatchObject({ kind: 'reject' })
+    const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '一起处理' }] })
+    expect(await enter('weekly', 1, user)).toMatchObject({ kind: 'reject' })
+    await expect(run()).rejects.toThrow('维护已结束')
+    expect(await enter('weekly', 2)).toMatchObject({ kind: 'enter' })
+    const assembly = await f.ctx.systemPrompt.assemble({ scope: f.agent })
+    expect(assembly.contexts.map(c => c.text)).toContain(review.text)
+    expect(renderPrompt(assembly)).not.toContain(LEAD_PROMPT)
+    await run()
+    expect(f.service.archiveBatch).toHaveBeenCalledExactlyOnceWith('main', ['old'], review, signal)
+    review.candidates.clear()
+    expect(await enter('weekly', 3)).toMatchObject({ kind: 'enter', messages: [] })
+    await expect(run()).rejects.toThrow('维护已结束')
   })
 
   it('只保留主控系统指令与获准的运行时上下文', async () => {
@@ -273,6 +424,8 @@ describe('真实 DSH Lead 装配', () => {
       await f.agent.ctx.waterfall('agent/pre-step', {
         agent: f.agent, messages: [], turn: 1, step: 1, signal, modelSelection: { provider: 'test', model: 'test' },
       }, async () => ({ kind: 'enter' as const, messages: [] }))
+      session.append('step/start', { turn: 1, step: 1 })
+      await Promise.resolve()
       return renderPrompt(accepted)
     }
     expect(await currentPrompt()).not.toContain('；design')
@@ -307,7 +460,7 @@ describe('真实 DSH Lead 装配', () => {
   it('并发 configure 串行重装，不重复注册或遗留空掩码', async () => {
     const f = await fixture()
     await Promise.all([f.service.configurePreset(f.agent), f.service.configurePreset(f.agent)])
-    expect(f.names()).toEqual([...leadToolAllowList(), 'orchestrator_dispatch', 'orchestrator_get', 'request_user_input'].sort())
+    expect(f.names()).toEqual([...leadToolAllowList(), 'orchestrator_dispatch', 'orchestrator_get', 'orchestrator_archive', 'request_user_input'].sort())
     expect(f.service.presetConfigurations.size).toBe(0)
   })
 
@@ -518,6 +671,8 @@ it('恢复旧轮次后，手工请求清除已停用的专项提示词并保留�
   await f.agent.ctx.waterfall('agent/pre-step', {
     agent: f.agent, turn: 2, step: 1, signal, messages: [], modelSelection: { provider: 'test', model: 'test' },
   }, async () => ({ kind: 'enter' as const, messages: [] }))
+  session.append('step/start', { turn: 2, step: 1 })
+  await Promise.resolve()
   const visible = session.deriveMessages()
   expect(visible.map(message => message.role)).toEqual(['system', 'user'])
   expect(JSON.stringify(visible)).toContain('保留的工作区上下文')
@@ -597,9 +752,10 @@ targets:
   }
   const idleTools = await resolveTools()
   expect(idleTools.declarations.map(tool => tool.name).sort())
-    .toEqual(['bash', 'create_ui', 'present', 'read', 'request_user_input', 'schedule_create', 'skill', 'subagent', 'todo_write', 'write'])
+    .toEqual(['bash', 'create_ui', 'present', 'read', 'request_user_input', 'schedule_create', 'skill', 'subagent',
+      'task_completed', 'task_failed', 'task_running', 'task_todo', 'todo_write', 'write'])
   expect(await workerContext(idleTools)).not.toContain('# 生成式 UI')
-  expect(await workerContext(idleTools)).not.toContain('# 任务上报')
+  expect(await workerContext(idleTools)).toContain('# 任务上报')
   documents = [{ yaml, enabled: ['worker'] }]
   expectModuleGenui(await workerContext(idleTools))
   const commonTracker = service.workerExecutions.get('lead')
@@ -684,7 +840,7 @@ targets:
   const guidance = renderPrompt(assembly)
   expect(guidance.match(/^# 任务上报$/gm)).toHaveLength(1)
   expect(guidance).toContain('任务是否结算，以你成功调用 `task_completed` 或 `task_failed` 为准')
-  expect(guidance).toContain('最后单独提交终态')
+  expect(guidance).toContain('再单独提交终态')
   expect(guidance).toContain('- `task_running`。开工先报一次')
   expect(guidance).toContain('关键文件放在 `artifacts`，使用子工作区相对路径')
   expect(guidance).toContain('填入 `create_ui` 返回的 `uiRef`')
@@ -697,7 +853,8 @@ targets:
   expect(beforeEntered.results[0].result.isError).toBe(true)
   tracker.enter(message.id)
   const result = await execute(toolStep, 3, 'report')
-  expect(result.results[0].result).toMatchObject({ isError: false, concludesTurn: true })
+  expect(result.results[0].result.isError).toBe(false)
+  expect(result.concluded).toBe(false)
   expect(service.reportFromWorker).toHaveBeenCalledWith('completed', { result: '完成' }, 'lead', tracker.active(), expect.objectContaining({ signal: expect.any(AbortSignal) }))
   tracker.finish(3)
 

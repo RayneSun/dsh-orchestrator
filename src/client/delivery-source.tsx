@@ -36,6 +36,7 @@ function Citation({ feed, id, trigger, children }: {
   const [error, setError] = useState(false)
   if (!conv) return <>{children}</>
   if (trigger) return null
+  if ('messageIds' in conv) return <span className="dsho-source dsho-archived"><span>{conv.title} · 已归档</span></span>
   return <>
     <button type="button" className="dsho-source" onClick={async () => {
       setError(false)

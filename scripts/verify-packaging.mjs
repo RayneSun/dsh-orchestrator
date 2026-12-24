@@ -70,7 +70,7 @@ const { TYPERT: host } = await import(new URL('../lib/typert.host.js', import.me
 const { TYPERT_REMOTE: remote } = await import(new URL('../lib/typert.remote-client.js', import.meta.url))
 validateTypertManifest(pkg.name, host)
 if (host?.face !== 'host') fail('host typert face missing')
-const expectedIds = ['openLead', 'snapshot', 'setScheduleStatus', 'checkWorkerTools', 'capabilityCatalog']
+const expectedIds = ['leadBinding', 'openLead', 'snapshot', 'archiveConversation', 'setScheduleStatus', 'checkWorkerTools', 'capabilityCatalog']
   .map(method => `${pkg.name}#orchestrator/${method}`).sort()
 for (const [label, manifest, descriptors] of [
   ['host', host, host?.invocations],
@@ -132,6 +132,7 @@ for (const required of [
   'prompts/memory.md',
   'prompts/personal.default.md',
   'prompts/daydream.md',
+  'prompts/declutter.md',
   'skills/hippocampus-memory/SKILL.md',
   'skills/hippocampus-memory/references/memory.md',
   'skills/hippocampus-memory/references/maintenance.md',

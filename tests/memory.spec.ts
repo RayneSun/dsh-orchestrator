@@ -126,16 +126,36 @@ it.each([false, true])('已缓存的旧主控身份会撤下，记忆开启状�
     const session = await f.createSession('lead-persona-history')
     Object.assign(f.agent, { session })
     const prompt = '你是用户的主控助理。' + (enabled ? '\n- 记忆查询和维护：旧说明' : '')
+    session.append('turn/start', { turn: 1 })
+    session.append('step/start', { turn: 1, step: 1 })
     session.append('system/message', { turn: 1, step: 1, message: createMessage({
       role: 'system', content: [{ type: 'text', text: prompt }],
       source: { kind: 'system-prompt', sections: [{ name: PERSONA_PREFIX_SECTION, order: 0, state: 'active', contentIndex: 0 }] },
     }) }, { surfaceOp: 'append' })
-    const decision = await f.agent.ctx.waterfall('agent/pre-step', {
-      agent: f.agent, turn: 2, step: 1, signal: AbortSignal.timeout(5000), messages: [],
+    session.append('step/end', { turn: 1, step: 1 })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    const propose = (turn: number) => f.agent.ctx.waterfall('agent/pre-step', {
+      agent: f.agent, turn, step: 1, signal: AbortSignal.timeout(5000), messages: [],
       modelSelection: { provider: 'test', model: 'test' },
     }, async () => ({ kind: 'enter' as const, messages: [] }))
-    expect(decision).toHaveProperty('startsRequestSeries', true)
+    session.append('turn/start', { turn: 2 })
+    expect(await propose(2)).toHaveProperty('startsRequestSeries', true)
+    session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    session.append('turn/start', { turn: 3 })
+    expect(await propose(3)).toHaveProperty('startsRequestSeries', true)
+    session.append('step/start', { turn: 3, step: 1 })
+    session.append('step/end', { turn: 3, step: 1 })
+    session.append('turn/end', { turn: 3, reason: { kind: 'completed' } })
+    await Promise.resolve()
+    expect(session.snapshotEvents().at(-1)?.type).toBe('turn/end')
+    session.append('turn/start', { turn: 4 })
+    expect(await propose(4)).toHaveProperty('startsRequestSeries', true)
+    expect(JSON.stringify(session.deriveMessages())).toContain('你是用户的主控助理')
+    session.append('step/start', { turn: 4, step: 1 })
+    await Promise.resolve()
     expect(JSON.stringify(session.deriveMessages())).not.toContain('你是用户的主控助理')
+    session.append('step/end', { turn: 4, step: 1 })
+    session.append('turn/end', { turn: 4, reason: { kind: 'completed' } })
   } finally {
     stop()
     await f.dispose()

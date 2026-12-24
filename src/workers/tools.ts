@@ -5,7 +5,6 @@ import {
   TASK_RUNNING_TOOL_PARAMETERS, TASK_TODO_TOOL_PARAMETERS,
 } from '../tool-parameters.ts'
 import type { TaskReportStatus } from '../types.ts'
-import { statusConcludesTurn } from '../state-machine.ts'
 import { toJson } from '../json.ts'
 import type { WorkerExecutions, WorkerExecution } from './execution.ts'
 
@@ -26,14 +25,14 @@ const reports = [
     name: 'task_completed',
     status: 'completed',
     parameters: TASK_COMPLETED_TOOL_PARAMETERS,
-    description: '提交当前任务的成功结果并结束本轮。',
+    description: '提交当前任务的成功结果。',
     guidance: '目标达成后，`result` 写用户关心的结论。关键文件放在 `artifacts`，使用子工作区相对路径，提交后会自动显示为文件卡。正文省略执行过程、文件路径和卡片已展示的明细。',
   },
   {
     name: 'task_failed',
     status: 'failed',
     parameters: TASK_FAILED_TOOL_PARAMETERS,
-    description: '提交当前任务的失败原因并结束本轮。',
+    description: '提交当前任务的失败原因。',
     guidance: '任务目标确实未达成时，说明原因和已经尝试的办法。遇到权限、配置、依赖、网络等系统阻碍，填写对应的 `reasonCode`。调查已得到明确结论时，按成功交付该结论。',
   },
 ] as const
@@ -49,19 +48,22 @@ export function isWorkerReportTool(tool: ToolDefinition | undefined): boolean {
   return tool !== undefined && workerReportTools.has(tool.origin ?? tool)
 }
 
-function renderWorkerGuidance(getTool: (name: string) => ToolDefinition | undefined, taskTodo: boolean): string {
+function renderWorkerGuidance(getTool: (name: string) => ToolDefinition | undefined, taskTodo: boolean, specialist: boolean): string {
   const available = reports.filter(({ name }) => isWorkerReportTool(getTool(name)))
   const hasTodo = taskTodo && isWorkerReportTool(getTool(todoTool.name))
   if (!available.length && !hasTodo) return ''
 
   const canCreateUi = Boolean(getTool('create_ui'))
-  let intro = '你负责这次派发的进展和结算。子智能体和后台任务的结果由你汇总。'
-  const terminal = available.filter(({ status }) => statusConcludesTurn(status)).map(({ name }) => `\`${name}\``)
+  let intro = '你负责当前任务的进展和结算。子智能体和后台任务的结果由你汇总。'
+  if (!specialist) {
+    intro += '司南派发和用户在本会话直接交办的任务都用这套规则。闲聊和简单答复直接回复。单独更新用户待办只用 `task_todo`。独立触发的原生日程沿用原生工具。'
+  }
+  const terminal = available.filter(({ status }) => status !== 'running').map(({ name }) => `\`${name}\``)
   if (terminal.length) {
     const preparations = ['制品']
     if (canCreateUi) preparations.push('展示卡')
     if (hasTodo) preparations.push('待办更新')
-    intro += `任务是否结算，以你成功调用 ${terminal.join(' 或 ')} 为准。先完成需要交付的${preparations.join('、')}，最后单独提交终态。提交成功后，本轮结束。`
+    intro += `任务是否结算，以你成功调用 ${terminal.join(' 或 ')} 为准。先完成需要交付的${preparations.join('、')}，再单独提交终态。提交后可以继续在会话中向用户回复正文。`
   }
   const sections = ['# 任务上报', intro]
   if (available.length) {
@@ -96,7 +98,7 @@ export function registerWorkerTools(
   todo: (args: unknown, execution: WorkerExecution, exec: ToolRunContext) => Promise<unknown>,
   keep: (dispose: () => unknown) => void,
   taskTodo: boolean,
-  allowCompletePersona = false,
+  specialist: boolean,
 ): void {
   const definitions: ToolDefinition[] = []
   const requireExecution = (exec: ToolRunContext) => {
@@ -110,12 +112,7 @@ export function registerWorkerTools(
       description: tool.description,
       parameters: tool.parameters,
       output: sharedJsonOutput,
-      execute: async (args: unknown, exec: ToolRunContext) => {
-        const execution = requireExecution(exec)
-        const result = await report(tool.status, args, execution, exec)
-        if (statusConcludesTurn(result.status)) exec.concludeTurn()
-        return toJson(result)
-      },
+      execute: async (args: unknown, exec: ToolRunContext) => toJson(await report(tool.status, args, requireExecution(exec), exec)),
     })
     definitions.push(definition)
   }
@@ -130,36 +127,29 @@ export function registerWorkerTools(
     definitions.push(definition)
   }
 
-  let mounted: (() => void)[] = []
-  let runtimeText = ''
-  keep(executions.trackManagedTools(active => {
-    if (!active) {
-      runtimeText = ''
-      for (const dispose of mounted.splice(0).reverse()) dispose()
-      return
-    }
-    if (mounted.length) return
+  const mount = (generation?: WorkerExecution) => {
+    const mounted: (() => void)[] = []
+    const release = () => { for (const dispose of mounted.splice(0).reverse()) dispose() }
     try {
       const registry = new AgentToolRegistry()
-      const generation = executions.active()
       for (const definition of definitions) {
-        const tool: ToolDefinition = { ...definition, execute(args, exec) {
+        const tool: ToolDefinition = generation ? { ...definition, execute(args, exec) {
           if (executions.active() !== generation) throw new Error('任务上报工具所属的派发已结束')
           return definition.execute(args, exec)
-        } }
+        } } : definition
         workerReportTools.add(tool)
         registry.register(tool)
       }
       registry.set(agent, definitions.map(tool => tool.name))
       mounted.push(agent.ctx.tools.include(registry))
       const guidance = (tools: readonly ToolDefinition[]) => renderWorkerGuidance(
-        name => tools.find(tool => tool.name === name), taskTodo,
+        name => tools.find(tool => tool.name === name), taskTodo, specialist,
       )
       mounted.push(agent.ctx.systemPrompt.section({
         name: reportSection,
         order: 600,
         interpolate: false,
-        retirement: '本次主控派发的任务上报规则已撤回。',
+        ...(specialist && { retirement: '本次司南派发的任务上报规则已撤回。' }),
         text: ({ scope, toolStep }) => {
           if (scope !== agent) return ''
           const tools = toolStep?.declarations ?? agent.ctx.tools.getAll(agent)
@@ -167,7 +157,8 @@ export function registerWorkerTools(
         },
       }))
       // 专用预设可保留完整人设。平台会抑制其他系统段，此时只在必需上下文呈现同一份上报说明。
-      if (allowCompletePersona) {
+      if (specialist) {
+        let runtimeText = ''
         mounted.push(agent.ctx.systemPrompt.context({
           name: reportSection, order: 600, required: true, interpolate: false,
           text: ({ scope }) => scope === agent ? runtimeText : '',
@@ -182,8 +173,21 @@ export function registerWorkerTools(
         }))
       }
     } catch (error) {
-      for (const dispose of mounted.splice(0).reverse()) dispose()
+      release()
       throw error
+    }
+    return release
+  }
+  if (!specialist) {
+    keep(mount())
+    return
+  }
+  let release: (() => void) | undefined
+  keep(executions.trackManagedTools(active => {
+    if (active) release ??= mount(executions.active())
+    else {
+      release?.()
+      release = undefined
     }
   }))
 }

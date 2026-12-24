@@ -1,10 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createSystemMessage, type ContextFormed, type SystemMessage } from '@deepseek-ai/dsh-llm'
+import type { ContextFormed, SystemMessage } from '@deepseek-ai/dsh-llm'
+import type { SessionSeq } from '@deepseek-ai/dsh-session'
 import { joinContextSections, PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
 import { NAVI_ENGLISH_NAME, NAVI_NAME } from '../identity.ts'
 import { hasLeadMemoryCapability } from '../messages.ts'
 import { LEAD_PRESET } from '../workers/catalog.ts'
+import { retireHistoryNodes } from '../session-history.ts'
 import { skillLookup } from '../workers/module-context.ts'
 import type { SkillRegistry } from '../workers/skills.ts'
 import { legacyMemoryContextName, memoryContextName, memoryReadToolName, memorySkillName } from './names.ts'
@@ -51,8 +53,8 @@ export function installMemoryHistory(host: Context, enabledPreset: (agent: Agent
   const scannedWhileDisabled = new WeakMap<Agent, number>()
   return host.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
     const preset = enabledPreset(agent)
+    const retired = new Set<SessionSeq>()
     let changed = false
-    // Let native tool-skill assemble its replacement after invalid catalogs leave the surface.
     if (preset === 'standard') {
       const registry = host.get('skills') as SkillRegistry | undefined
       const snapshot = await registry?.snapshot(skillLookup(host, agent, signal))
@@ -61,10 +63,7 @@ export function installMemoryHistory(host: Context, enabledPreset: (agent: Agent
         for (const seq of [...agent.session.surface.nodes]) {
           const event = agent.session.eventAt(seq)
           if (event?.type !== 'user/message' || !memoryCatalog(event.data.source)?.some(skill => !names.has(skill.name))) continue
-          agent.session.append('system/message', { turn, step, message: createSystemMessage('') }, {
-            surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
-          })
-          changed = true
+          retired.add(seq)
         }
       }
     }
@@ -76,16 +75,16 @@ export function installMemoryHistory(host: Context, enabledPreset: (agent: Agent
       if (isEmpty) continue
       const event = agent.session.eventAt(seq)
       if (event?.type !== 'system/message' || !staleMemoryPrompt(event.data.message, preset === LEAD_PRESET)) continue
-      agent.session.append('system/message', { turn, step, message: createSystemMessage('') }, {
-        surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
-      })
-      changed = true
+      retired.add(seq)
     }
     const refreshing = decision.messages.some(message => runtimeSections(message.source) !== undefined)
     const catalogUpdated = decision.messages.some(message => (message.source as { kind: string }).kind === 'skill-catalog')
     if (active) {
       scannedWhileDisabled.delete(agent)
-      if (step !== 1 && !refreshing && !catalogUpdated) return changed ? { ...decision, startsRequestSeries: true } : decision
+      if (step !== 1 && !refreshing && !catalogUpdated) {
+        retireHistoryNodes(host, agent, turn, step, signal, retired)
+        return retired.size ? { ...decision, startsRequestSeries: true } : decision
+      }
     }
     const after = active ? -1 : scannedWhileDisabled.get(agent) ?? -1
     let scanned = after
@@ -111,7 +110,7 @@ export function installMemoryHistory(host: Context, enabledPreset: (agent: Agent
             content: [{ type: 'text', text: `<system-reminder>\n${content}\n</system-reminder>` }],
           }, intent)
         } else {
-          agent.session.append('system/message', { turn, step, message: createSystemMessage('') }, intent)
+          retired.add(seq)
         }
       } else if (!active && event?.type === 'tool/result' && !event.data.message.isError) {
         const call = event.sourceEventSeqs?.map(origin => agent.session.eventAt(origin)).find(origin => origin?.type === 'tool/call')
@@ -123,7 +122,11 @@ export function installMemoryHistory(host: Context, enabledPreset: (agent: Agent
       } else continue
       changed = true
     }
-    if (!active) scannedWhileDisabled.set(agent, scanned)
-    return changed ? { ...decision, startsRequestSeries: true } : decision
+    retireHistoryNodes(host, agent, turn, step, signal, retired)
+    if (!active) {
+      for (const seq of retired) scanned = Math.min(scanned, seq - 1)
+      scannedWhileDisabled.set(agent, scanned)
+    }
+    return changed || retired.size ? { ...decision, startsRequestSeries: true } : decision
   }, { prepend: true })
 }

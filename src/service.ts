@@ -24,10 +24,9 @@ import { DISPATCH_TOOL_PARAMETERS } from './tool-parameters.ts'
 import {
   capabilityCatalogRequestSchema, checkWorkerToolsRequestSchema, TYPERT_REMOTE,
   type CapabilityCatalog, type CapabilityCatalogRequest, type CheckWorkerToolsRequest, type CheckWorkerToolsResult,
-  type OpenLeadRequest, type SetScheduleStatusRequest, type SnapshotRequest,
+  type ArchiveConversationRequest, type LeadBindingRequest, type OpenLeadRequest, type SetScheduleStatusRequest, type SnapshotRequest,
 } from './remote.ts'
 import { toJson } from './json.ts'
-import { isUnfinishedTask } from './task-lifecycle.ts'
 import { planScheduleChanges } from './schedule-changes.ts'
 import { isWorkerToolForbidden } from './worker-policy.ts'
 import { installLeadToolPolicy, leadToolAllowList } from './lead-policy.ts'
@@ -50,7 +49,10 @@ import { normalizeProgressSteps } from './progress.ts'
 import { readModelAttribution, withModelAttribution } from './model-info.ts'
 import { buildChildWorkspace } from './workspaces.ts'
 import { orchestratorDomain } from './storage.ts'
-import { resolveLeadSession } from './lead-session.ts'
+import { archiveTool, archiveToolName, eligibleForArchive, mountDeclutter, type ArchiveReview } from './archive.ts'
+import { WeeklyMaintenance } from './weekly-maintenance.ts'
+import { installLeadGuards } from './lead-guards.ts'
+import { accessibleLeadWorkspace, resolveLeadSession } from './lead-session.ts'
 import { buildPresetDefinitions, LEAD_PRESET } from './presets.ts'
 import { daydreamTools, MemoryRuntime } from './memory/runtime.ts'
 import { evolvedSkillProvider, isMemoryWrite, legacyMemoryPackage, memoryReadToolName, memorySkillName, memoryWrites } from './memory/names.ts'
@@ -62,6 +64,8 @@ import {
   failConversation,
   failTask,
   interruptTaskAfterRestart,
+  isActiveTask,
+  isTerminal,
   awaitingConversation,
   pauseConversation,
   pauseTask,
@@ -76,6 +80,7 @@ import {
   type TaskTransitionInput,
 } from './state-machine.ts'
 import {
+  DEFAULT_FORGET_DAY,
   createConversation,
   createId,
   createTask,
@@ -86,8 +91,6 @@ import {
   type ScheduleRecord,
   type TaskRecord,
   relativePathSchema,
-  activeTaskStatuses,
-  terminalTaskStatuses,
   type DeliveryToggles,
   dispatchInputSchema,
   conversationIdInputSchema,
@@ -217,6 +220,7 @@ interface OrchestratorConfigRefs {
   workerModules?: ConfigRef<WorkerModules>
   capabilityModules?: ConfigRef<ModuleDocument[] | null>
   memoryEnabled?: ConfigRef<boolean>
+  forgetDay?: ConfigRef<number>
   memoryDir?: string
 }
 
@@ -236,6 +240,7 @@ export class OrchestratorService extends TypertRemoteService {
     deliverOnCompleted: sz.boolean().default(true).volatile(),
     deliverOnFailed: sz.boolean().default(true).volatile(),
     deliverOnInterrupted: sz.boolean().default(true).volatile(),
+    forgetDay: sz.natural().min(1).default(DEFAULT_FORGET_DAY).volatile(),
     memoryEnabled: sz.boolean().default(true).volatile(),
     memoryDir: sz.string(),
     workers: sz.array(sz.object({
@@ -263,6 +268,8 @@ export class OrchestratorService extends TypertRemoteService {
 
   private readonly workerCatalog: WorkerCatalog
   private readonly memory?: MemoryRuntime
+  private readonly declutter?: WeeklyMaintenance
+  private createLead?: Context['sessionController']['create']
   private ready: Promise<void>
   private domain: DomainType | undefined
   private chain: Promise<unknown> = Promise.resolve()
@@ -300,6 +307,8 @@ export class OrchestratorService extends TypertRemoteService {
       })
     }
     this.workerCatalog = new WorkerCatalog(configRefs?.workers)
+    const profile = hostCtx.get('profileContext') as { dir: string } | undefined
+    if (profile) this.declutter = new WeeklyMaintenance(hostCtx, profile.dir, 'declutter')
     this.memory = MemoryRuntime.create(hostCtx, () => configRefs?.memoryEnabled?.get() !== false, configRefs?.memoryDir)
     this.ready = this.start()
   }
@@ -371,6 +380,13 @@ export class OrchestratorService extends TypertRemoteService {
       await this.refreshBundleModules(false)
       await this.registerPresets()
       this.hostCtx.effect(() => {
+        const guards = installLeadGuards(this.hostCtx, () => domain.table('bindings').get('lead')?.sessionId,
+          (id, cwd) => (id === this.declutter?.sessionId && cwd === this.declutter.workspace)
+            || (id === this.memory?.daydreamSessionId && this.memory.isDaydreamPath(cwd)))
+        this.createLead = guards.createLead
+        return guards.dispose
+      }, 'orchestrator: fixed lead')
+      this.hostCtx.effect(() => {
         const offStatuses = [[taskPausedEvent, taskPauseInput] as const,
           ...Object.entries(taskReportInputSchemas).map(([status, schema]) => [taskStatusEvent(status as TaskReportStatus), schema] as const),
         ].map(([event, schema]) => core.registerStatus(event, 1,
@@ -409,9 +425,13 @@ export class OrchestratorService extends TypertRemoteService {
             const rest = await next()
             const conv = this.conversationByChild(String(sessionId))
             const active = conv?.activeTaskId ? this.taskById(conv.activeTaskId) : undefined
-            if (!conv || !active || !isUnfinishedTask(active.status)) return rest
+            if (!conv || !active || isTerminal(active.status)) return rest
             const label = active.status === 'paused' ? '任务暂停' : '任务进行中'
             return [{ kind: 'orchestrator', items: [{ id: conv.id, label: `${label}：${active.subject}` }] }, ...rest]
+          })
+        const offRestore = (this.hostCtx.on as (event: string, handler: (request: { sessionId: SessionId }) => void) => () => void)
+          .call(this.hostCtx, 'workspace/session-unarchiving', ({ sessionId }) => {
+            if (this.conversationByChild(sessionId)?.archivedAt) throw new Error('司南已永久归档该子会话')
           })
         this.recoveryTimer = setInterval(() => { void this.recoverDeliveries() }, RECOVERY_INTERVAL_MS)
         this.recoveryTimer.unref()
@@ -423,6 +443,7 @@ export class OrchestratorService extends TypertRemoteService {
           offPresentation()
           offScheduleChanged()
           offActivity()
+          offRestore()
           if (this.scheduleSyncTimer) clearTimeout(this.scheduleSyncTimer)
           if (this.recoveryTimer) clearInterval(this.recoveryTimer)
           for (const executions of this.workerExecutions.values()) executions.invalidate(new Error('编排服务已停止'))
@@ -436,6 +457,7 @@ export class OrchestratorService extends TypertRemoteService {
 
       await this.recoverRuntimeState()
       this.memory?.startDaydream()
+      this.declutter?.start()
       void this.recoverDeliveries()
       void this.syncScheduleMarks().catch(error => {
         this.hostCtx.logger.warn(`orchestrator: initial schedule mark sync failed: ${String(error)}`)
@@ -471,50 +493,82 @@ export class OrchestratorService extends TypertRemoteService {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
   }
 
-  private snapshotFor(parentSessionId: string): Snapshot {
-    const conversations = [...this.conversations().entries()]
-      .map(([, conv]) => conv)
-      .filter(conv => conv.parentSessionId === parentSessionId)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-      .map(conv => ({
-        ...conv,
-        hasActiveSchedule: Boolean(this.activeScheduleIds.get(conv.childSessionId)?.size),
-      }))
+  private canAccessSession(id: string) {
+    return this.hostCtx.get('remoteAccess')?.allows({ kind: 'session', id: id as SessionId }) === true
+  }
+
+  private requireConversationAccess(parentSessionId: string, id: string) {
+    const conv = this.conversationById(id)
+    if (!conv || conv.parentSessionId !== parentSessionId
+      || !this.canAccessSession(parentSessionId) || !this.canAccessSession(conv.childSessionId)) {
+      throw new Error('无法访问该子会话')
+    }
+  }
+
+  async snapshot({ parentSessionId }: SnapshotRequest): Promise<Snapshot> {
+    await this.ready
+    if (!this.canAccessSession(parentSessionId)) throw new Error('无法访问该主会话')
+    const conversations: Snapshot['conversations'] = []
+    const archived = new Map<string, NonNullable<Snapshot['archivedSources']>[number]>()
+    for (const [, conv] of this.conversations().entries()) {
+      if (conv.parentSessionId !== parentSessionId || !this.canAccessSession(conv.childSessionId)) continue
+      const { id, title, workspaceDir, childSessionId } = conv
+      if (conv.archivedAt) {
+        archived.set(id, { id, title, workspaceDir, childSessionId, parentSessionId, messageIds: [] })
+      } else {
+        conversations.push({ ...conv, hasActiveSchedule: Boolean(this.activeScheduleIds.get(childSessionId)?.size) })
+      }
+    }
+    conversations.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     const byId = new Map(conversations.map(conv => [conv.id, conv]))
-    const tasks = [...this.tasks().entries()]
-      .map(([, task]) => task)
-      .filter(task => byId.has(task.conversationId))
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-      .map(task => {
-        const active = this.activeScheduleIds.get(byId.get(task.conversationId)!.childSessionId)
-        const { settlement: _receipt, questionRequestId: _legacyRequestId, pauseSource, ...record } = task
-        return { ...record, ...(task.status === 'paused' && pauseSource?.requestId && { pauseRequestId: pauseSource.requestId }),
-          hasActiveSchedule: task.scheduleIds.some(id => active?.has(id)) }
-      })
-    const schedules = [...this.schedules().entries()]
-      .map(([, item]) => item)
-      .filter(item => item.parentSessionId === parentSessionId)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-      .map(item => ({ ...item, conversationTitle: byId.get(item.conversationId)?.title ?? '' }))
-    return { conversations, tasks, schedules }
+    const tasks: Snapshot['tasks'] = []
+    for (const [, task] of this.tasks().entries()) {
+      if (task.parentSessionId !== parentSessionId) continue
+      const conv = byId.get(task.conversationId)
+      if (!conv) {
+        if (task.delivery?.state === 'delivered') archived.get(task.conversationId)?.messageIds.push(task.delivery.messageId)
+        continue
+      }
+      const active = this.activeScheduleIds.get(conv.childSessionId)
+      const { settlement: _receipt, questionRequestId: _legacyRequestId, pauseSource, ...record } = task
+      tasks.push({ ...record, ...(task.status === 'paused' && pauseSource?.requestId && { pauseRequestId: pauseSource.requestId }),
+        hasActiveSchedule: task.scheduleIds.some(id => active?.has(id)) })
+    }
+    tasks.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    const schedules: Snapshot['schedules'] = []
+    for (const [, item] of this.schedules().entries()) {
+      if (item.parentSessionId !== parentSessionId) continue
+      const source = byId.get(item.conversationId) ?? archived.get(item.conversationId)
+      if (source) schedules.push({ ...item, conversationTitle: source.title })
+    }
+    schedules.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    const linked = new Set(schedules.map(item => item.conversationId))
+    const archivedSources = [...archived.values()].filter(source => source.messageIds.length || linked.has(source.id))
+    return { conversations, tasks, schedules, ...(archivedSources.length && { archivedSources }) }
+  }
+
+  /** 冷启动只查已有绑定，读取左栏绝不创建或认领会话。 */
+  async leadBinding(_request: LeadBindingRequest) {
+    await this.ready
+    const id = this.requireDomain().table('bindings').get('lead')?.sessionId
+    return { sessionId: id && accessibleLeadWorkspace(this.hostCtx, id as SessionId) ? id : null }
   }
 
   /** 首次进入时只认领工作区内的根会话，后续导航不随最近访问的工作区变化。 */
-  async openLead({ workspaceId }: OpenLeadRequest): Promise<{ sessionId: string }> {
+  async openLead(_request: OpenLeadRequest): Promise<{ sessionId: string }> {
     await this.ready
     return this.serialize(async () => {
       const bindings = this.requireDomain().table('bindings')
       const bound = bindings.get('lead')?.sessionId
-      const sessionId = await resolveLeadSession(this.hostCtx, workspaceId, bound,
-        () => new Set([...this.conversations().entries()].map(([, c]) => c.parentSessionId)))
-      if (sessionId !== bound) await bindings.put('lead', { sessionId })
+      const sessionId = await resolveLeadSession(this.hostCtx, bound,
+        () => new Set([...this.conversations().entries()].map(([, c]) => c.parentSessionId)),
+        [this.declutter?.sessionId, this.memory?.daydreamSessionId], this.createLead)
+      if (sessionId !== bound) {
+        await bindings.put('lead', { sessionId })
+        this.emitChanged()
+      }
       return { sessionId }
     })
-  }
-
-  async snapshot(request: SnapshotRequest): Promise<Snapshot> {
-    await this.ready
-    return this.snapshotFor(request.parentSessionId)
   }
 
   /** 看板用户画勾/取消画勾日程（会话页与日程页同一入口）；持久化并驱动看板刷新。 */
@@ -523,6 +577,7 @@ export class OrchestratorService extends TypertRemoteService {
     await this.serialize(async () => {
       const item = this.schedules().get(request.scheduleId)
       if (!item || item.status === 'cancelled') throw new Error('日程不存在或已作废')
+      this.requireConversationAccess(item.parentSessionId, item.conversationId)
       const now = timestamp()
       await this.schedules().put(item.id, {
         ...item,
@@ -579,8 +634,12 @@ export class OrchestratorService extends TypertRemoteService {
     catch { return undefined }
   }
 
+  private isDeclutter(scope?: ScopeKey): boolean {
+    return !!this.declutter && (scope as Agent | undefined)?.session?.header?.cwd === this.declutter.workspace
+  }
+
   private isLead(agent: Agent): boolean {
-    return delegationDepthOf(agent) === 0 && this.composedPreset(agent) === LEAD_PRESET && !this.memory?.isDaydreamWorkspace(agent.session)
+    return delegationDepthOf(agent) === 0 && this.composedPreset(agent) === LEAD_PRESET && !this.isDeclutter(agent) && !this.memory?.isDaydreamWorkspace(agent.session)
   }
 
   private isWorkerPreset(agent: Agent): boolean {
@@ -656,12 +715,13 @@ export class OrchestratorService extends TypertRemoteService {
 
   admitsPresetTool(role: ModuleRole, tool: ToolDefinition, scope?: ScopeKey): boolean {
     const { name } = tool
+    if (role === 'lead' && this.isDeclutter(scope)) return name === archiveToolName
     if (role === 'lead' && this.isDaydreamScope(scope)) return this.memory?.available() === true && daydreamTools.has(name)
     if (name === memoryReadToolName) return this.memory?.available() === true
     if (role === 'worker') return permitsCommonWorkerTool(this.moduleConfig().worker, name, tool)
     if (isMemoryWrite(name)) return this.memory?.available() === true
     if (name === 'skill' && this.memory?.available()) return true
-    if ((name !== 'skill' && leadModuleNativeTools.has(name)) || name === 'orchestrator_dispatch' || name === 'orchestrator_get') return true
+    if ((name !== 'skill' && leadModuleNativeTools.has(name)) || name === 'orchestrator_dispatch' || name === 'orchestrator_get' || name === archiveToolName) return true
     return moduleTargets(this.moduleConfig().modules, 'lead').some(target =>
       name === 'skill' ? target.skills.length > 0 : target.tools.includes(name))
   }
@@ -711,7 +771,7 @@ export class OrchestratorService extends TypertRemoteService {
   }
 
   leadSkills() {
-    return this.moduleSkills(options => this.isDaydreamScope(options?.scope) ? new Set()
+    return this.moduleSkills(options => this.isDeclutter(options?.scope) || this.isDaydreamScope(options?.scope) ? new Set()
       : new Set(moduleTargets(this.moduleConfig().modules, 'lead').flatMap(target => target.skills)))
   }
 
@@ -768,7 +828,9 @@ export class OrchestratorService extends TypertRemoteService {
       try {
         const preset = this.composedPreset(agent)
         if (preset === WORKER_PRESET) await this.configureCommonWorker(agent)
-        else if (preset === LEAD_PRESET && this.memory?.isDaydreamWorkspace(agent.session)) this.configureDaydream(agent)
+        else if (preset === LEAD_PRESET && (this.isDeclutter(agent) || this.memory?.isDaydreamWorkspace(agent.session))) {
+          this.configureMaintenance(agent)
+        }
         else {
           if (this.isWorkerPreset(agent)) this.registerWorkerGenui(agent)
           installSkillHistoryPolicy(this.hostCtx, agent, undefined, dispose => this.keep(agent, dispose))
@@ -785,7 +847,7 @@ export class OrchestratorService extends TypertRemoteService {
     finally { if (pending.get(key) === run) pending.delete(key) }
   }
 
-  private configureDaydream(agent: Agent): void {
+  private configureMaintenance(agent: Agent): void {
     const keep = (dispose: () => unknown) => this.keep(agent, dispose)
     installPromptPolicy(agent, keep)
     installSkillHistoryPolicy(this.hostCtx, agent, () => this.presetSkills(agent), keep)
@@ -794,7 +856,10 @@ export class OrchestratorService extends TypertRemoteService {
       if (scope !== agent) return assembly
       return { ...assembly, sections: assembly.sections.filter(section => section.name !== PERSONA_PREFIX_SECTION) }
     }))
-    this.memory?.mount(agent.ctx, 'daydream', keep, agent)
+    if (this.declutter && this.isDeclutter(agent)) {
+      mountDeclutter(agent, this.declutter, keep, () => this.archiveReview(),
+        (ids, review, signal) => this.archiveBatch(review.parentSessionId, ids, review, signal))
+    } else this.memory?.mount(agent.ctx, 'daydream', keep, agent)
   }
 
   private async installLead(agent: Agent): Promise<void> {
@@ -964,6 +1029,7 @@ export class OrchestratorService extends TypertRemoteService {
     let binding: WorkerBinding
     try {
       if (!conv) throw new Error('Worker 会话记录不存在')
+      if (conv.archivedAt) throw new Error('该子会话已归档')
       if (reopening) discardRecoveredDispatches(agent.inbox)
       binding = await this.workerCatalog.resolve(id => this.hostCtx.agentPresets.resolve(id), undefined, conv)
       this.assertWorkerPreset(agent, binding)
@@ -1011,9 +1077,10 @@ export class OrchestratorService extends TypertRemoteService {
     })
     this.keep(agent, scoped.on('agent/inbox/claimed', ({ agent: owner, message, turn }) => {
       if (owner !== agent) return
-      const resume = message.source.kind === 'user' ? this.workerContinuation(childSessionId, executions) : undefined
-      // The loop captures ToolStep and the system prompt immediately after claiming the inbox.
-      executions.claim(message, turn, timestamp(), resume)
+      const userTask = message.source.kind === 'user'
+        ? this.workerContinuation(childSessionId, executions) ?? (binding.type === COMMON_WORKER ? { taskId: createId('task') } : undefined)
+        : undefined
+      executions.claim(message, turn, timestamp(), userTask)
     }))
     this.keep(agent, scoped.on('agent/pre-step', async ({ agent: owner, turn, step }, next) => {
       const continuation = owner === agent && step === 1 ? executions.continuation(turn) : undefined
@@ -1022,7 +1089,7 @@ export class OrchestratorService extends TypertRemoteService {
       if (continuation) {
         await executions.endingPause?.commit
         const resume = this.workerContinuation(childSessionId, executions)
-        if (executions.active() !== continuation || resume?.source.eventId !== continuation.resumeFrom
+        if (executions.active() !== continuation || resume?.source.eventId !== continuation.userInput?.resumeFrom
           || resume?.taskId !== continuation.origin.taskId
           || !decision.messages.some(message => message.id === continuation.messageId && message.source.kind === 'user')) {
           return { kind: 'reject' }
@@ -1076,7 +1143,7 @@ export class OrchestratorService extends TypertRemoteService {
         else registration.succeeded = true
       }
       if (exec.name === 'task_completed' && isWorkerReportTool(exec.definition) && !result.isError
-        && result.concludesTurn && !exec.signal.aborted && execution?.entered && execution.rootCalls.has(exec.rootCallId)) {
+        && !exec.signal.aborted && execution?.entered && execution.rootCalls.has(exec.rootCallId)) {
         const files = execution.completedFiles?.filter(path => !execution.presentedFiles?.has(path))
         if (files?.length) agent.session.append('deliverables/presented', {
           turn: execution.turn, callId: exec.callId, files: files.map(path => ({ path })),
@@ -1114,9 +1181,7 @@ export class OrchestratorService extends TypertRemoteService {
 
   private scheduleTasks(conv: ConversationRecord, scheduleIds: readonly string[]): TaskRecord[] {
     const ids = new Set(scheduleIds)
-    return [...this.tasks().entries()]
-      .map(([, item]) => item)
-      .filter(item => item.conversationId === conv.id && item.scheduleIds.some(id => ids.has(id)))
+    return this.tasksOf(conv.id).filter(item => item.scheduleIds.some(id => ids.has(id)))
   }
 
   private queueTodoProgress(childSessionId: string, rawTodos: unknown, execution: WorkerExecution): void {
@@ -1145,7 +1210,7 @@ export class OrchestratorService extends TypertRemoteService {
       if (!conv || !this.workerExecutions.get(childSessionId)?.isLive(pending.execution)) return
       if (this.executionTaskId(conv, pending.execution) !== pending.taskId) return
       const task = this.taskById(pending.taskId)
-      if (!task || !(activeTaskStatuses as readonly string[]).includes(task.status)) return
+      if (!task || !isActiveTask(task.status)) return
       const unchanged = JSON.stringify(task.progressSteps ?? []) === JSON.stringify(pending.steps)
       if (unchanged) return
       const now = timestamp()
@@ -1168,7 +1233,7 @@ export class OrchestratorService extends TypertRemoteService {
   private conversationCandidates(parentSessionId: string) {
     return [...this.conversations().entries()]
       .map(([, conv]) => conv)
-      .filter(conv => conv.parentSessionId === parentSessionId)
+      .filter(conv => conv.parentSessionId === parentSessionId && !conv.archivedAt)
       .map(conv => {
         const active = conv.activeTaskId ? this.taskById(conv.activeTaskId) : undefined
         const last = conv.lastTaskId ? this.taskById(conv.lastTaskId) : undefined
@@ -1214,6 +1279,17 @@ export class OrchestratorService extends TypertRemoteService {
           return toJson(await this.dispatch(args, agent))
         },
       }),
+      archiveTool(async (ids, exec) => {
+        requireLead(exec)
+        // 结果回投、定时消息等非真人轮次不能主动清理会话。
+        const events = agent.session.snapshotEvents()
+        for (let i = events.length - 1; i >= 0; i--) {
+          const event = events[i]
+          if (event.type === 'turn/start' || event.type === 'turn/end') break
+          if (event.type === 'user/message' && event.data.source.kind === 'user') return this.archiveBatch(parentId(), ids, undefined, exec.signal)
+        }
+        throw new Error('仅在用户明确要求清理或放弃整个事项时才可归档')
+      }),
       defineTool({
         name: 'orchestrator_get',
         description: '读取一个工作流的路由卡摘要、待办/日程和任务列表，不读取子会话全文。',
@@ -1225,10 +1301,8 @@ export class OrchestratorService extends TypertRemoteService {
           if (!parsed.success) return toJson({ error: 'conversation not found' })
           const { conversationId } = parsed.data
           const conv = this.conversationById(conversationId)
-          if (!conv || conv.parentSessionId !== parentId()) return toJson({ error: 'conversation not found' })
-          const tasks = [...this.tasks().entries()]
-            .map(([, task]) => task)
-            .filter(task => task.conversationId === conv.id)
+          if (!conv || conv.archivedAt || conv.parentSessionId !== parentId()) return toJson({ error: 'conversation not found' })
+          const tasks = this.tasksOf(conv.id)
             .map(task => ({
               subject: task.subject,
               status: task.status,
@@ -1287,6 +1361,159 @@ export class OrchestratorService extends TypertRemoteService {
     return { ok: true, status: 'background', conversationId: provisioned.conv.id }
   }
 
+  private archiveCutoff() {
+    const days = this.configRefs?.forgetDay?.get() ?? DEFAULT_FORGET_DAY
+    if (!Number.isSafeInteger(days) || days < 1) throw new Error('归档候选天数须为正整数')
+    return Date.now() - days * 86_400_000
+  }
+
+  /** 看板的活动标记有防抖，归档必须读取最新目录，暂停中的定时任务也要保护。 */
+  private async archiveExclusions() {
+    const schedule = this.scheduleService()
+    if (!schedule) throw new Error('定时任务服务不可用，已跳过自动归档')
+    const children = new Set<string>()
+    for (const { status, target } of await schedule.catalog()) {
+      if (target.sessionId && (status === 'active' || status === 'paused')) children.add(target.sessionId)
+    }
+    const pending = new Set<string>()
+    for (const [, item] of this.schedules().entries()) {
+      if (item.status === 'pending') pending.add(item.conversationId)
+    }
+    return (conv: ConversationRecord, tasks: TaskRecord[]) =>
+      children.has(conv.childSessionId) || pending.has(conv.id)
+      || this.hostCtx.agents.get(conv.childSessionId as SessionId)?.status === 'running'
+      || tasks.some(task => !isTerminal(task.status) || task.delivery?.state === 'pending')
+  }
+
+  private async archiveReview(): Promise<ArchiveReview> {
+    const parentSessionId = this.requireDomain().table('bindings').get('lead')?.sessionId
+    const candidates = new Map<string, number>()
+    if (!parentSessionId) return { parentSessionId: '', candidates, text: '' }
+    const excluded = await this.archiveExclusions()
+    const cutoff = this.archiveCutoff()
+    const history = new Map<string, TaskRecord[]>()
+    for (const [, task] of this.tasks().entries()) {
+      if (task.parentSessionId !== parentSessionId) continue
+      const tasks = history.get(task.conversationId) ?? []
+      tasks.push(task)
+      history.set(task.conversationId, tasks)
+    }
+    const items = []
+    for (const [, conv] of this.conversations().entries()) {
+      if (conv.parentSessionId !== parentSessionId) continue
+      const last = conv.lastTaskId && this.taskById(conv.lastTaskId)
+      if (!last || !eligibleForArchive(conv, last, cutoff)) continue
+      const tasks = history.get(conv.id) ?? []
+      if (excluded(conv, tasks)) continue
+      candidates.set(conv.id, conv.revision)
+      items.push({
+        conversationId: conv.id, title: conv.title, endedAt: last.endedAt, status: last.status,
+        dispatchCount: tasks.length, result: rosterExcerpt(last.result ?? last.error, 160),
+        recentRequests: tasks.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 3)
+          .map(task => rosterExcerpt(task.prompt, 100)),
+      })
+    }
+    items.sort((a, b) => Date.parse(b.endedAt) - Date.parse(a.endedAt))
+    return { parentSessionId, candidates, text: `归档候选（${timestamp()}，按结束时间从近到远）：\n${JSON.stringify(items)}` }
+  }
+
+  async archiveConversation({ parentSessionId, conversationId, revision }: ArchiveConversationRequest) {
+    await this.ready
+    await this.serialize(() => {
+      this.requireConversationAccess(parentSessionId, conversationId)
+      return this.archiveOne(parentSessionId, conversationId, { revision })
+    })
+    return { ok: true as const }
+  }
+
+  private async archiveBatch(parentSessionId: string, ids: string[], review?: ArchiveReview, signal?: AbortSignal) {
+    const archived: string[] = []
+    const skipped: { conversationId: string; error: string }[] = []
+    for (const id of ids) {
+      try {
+        if (review && !review.candidates.has(id)) throw new Error('不在本轮候选中')
+        await this.serialize(() => {
+          signal?.throwIfAborted()
+          return this.archiveOne(parentSessionId, id, { revision: review?.candidates.get(id), maintenance: !!review, signal })
+        })
+        archived.push(id)
+      } catch (e) {
+        signal?.throwIfAborted()
+        skipped.push({ conversationId: id, error: e instanceof Error ? e.message : '归档失败' })
+      }
+    }
+    return { archived, skipped }
+  }
+
+  private tasksOf(conversationId: string) {
+    return [...this.tasks().entries()].map(([, task]) => task).filter(task => task.conversationId === conversationId)
+  }
+
+  private async archiveOne(parentSessionId: string, id: string,
+    { revision, maintenance = false, signal }: { revision?: number; maintenance?: boolean; signal?: AbortSignal }) {
+    const conv = this.conversationById(id)
+    if (!conv || conv.parentSessionId !== parentSessionId) throw new Error('找不到子会话')
+    if (conv.archivedAt) {
+      if (conv.archivePending) await this.recoverArchive(conv)
+      if (this.conversationById(id)?.archivedAt) return
+      throw new Error('上次归档未完成，请重试')
+    }
+    if (revision !== undefined && revision !== conv.revision) throw new Error('子会话已变化，请重新确认')
+    const registry = this.hostCtx.get('workspaceRegistry')
+    if (!registry) throw new Error('工作区尚未就绪')
+    const tasks = this.tasksOf(id)
+    if (maintenance) {
+      const excluded = await this.archiveExclusions()
+      const last = conv.lastTaskId ? this.taskById(conv.lastTaskId) : undefined
+      if (!eligibleForArchive(conv, last, this.archiveCutoff()) || excluded(conv, tasks)) {
+        throw new Error('会话已不符合自动归档条件')
+      }
+    }
+    // 先记录意图。原生归档落盘后若进程退出，重启时仍可补齐任务状态。
+    signal?.throwIfAborted()
+    const pending = { ...conv, archivedAt: timestamp(), archivePending: true }
+    await this.conversations().put(id, pending)
+    const child = conv.childSessionId as SessionId
+    try {
+      signal?.throwIfAborted()
+      await registry.archiveSession(child, { stopActivity: !maintenance })
+    } catch (error) {
+      if (!registry.archivedSessionIds.includes(child)) {
+        await this.conversations().put(id, conv)
+        throw error
+      }
+    }
+    await this.finishArchive(pending, tasks)
+  }
+
+  private async recoverArchive(conv: ConversationRecord) {
+    const registry = this.hostCtx.get('workspaceRegistry')
+    if (!registry) throw new Error('工作区尚未就绪')
+    if (registry.archivedSessionIds.includes(conv.childSessionId as SessionId)) {
+      await this.finishArchive(conv, this.tasksOf(conv.id))
+    } else {
+      await this.conversations().put(conv.id, { ...conv, archivedAt: undefined, archivePending: undefined })
+      this.emitChanged()
+    }
+  }
+
+  private async finishArchive(conv: ConversationRecord, tasks: TaskRecord[]) {
+    const reason = '子会话已归档'
+    this.workerExecutions.get(conv.childSessionId)?.invalidate(new Error(reason))
+    for (const task of tasks) {
+      if (!isTerminal(task.status)) {
+        await this.tasks().put(task.id, interruptTaskForRevision(task, reason, conv.archivedAt))
+      } else if (task.delivery?.state === 'pending') {
+        await this.tasks().put(task.id, { ...task, revision: task.revision + 1, delivery: undefined })
+      }
+    }
+    await this.conversations().put(conv.id, {
+      ...conv, archivePending: undefined, state: 'idle', activeTaskId: null,
+      updatedAt: conv.archivedAt!, revision: conv.revision + 1,
+    })
+    this.emitChanged()
+  }
+
   private async provisionDispatch(
     args: DispatchInput,
     parent: Agent,
@@ -1299,13 +1526,14 @@ export class OrchestratorService extends TypertRemoteService {
     if (args.conversationId) {
       const existing = this.conversationById(args.conversationId)
       if (!existing || existing.parentSessionId !== parentSessionId) return { ok: false, result: { kind: 'error', error: 'conversation not found' } }
+      if (existing.archivedAt) throw new Error('该子会话已永久归档，无法复用')
       if (existing.state === 'failed') throw new Error('该工作流已失效，无法复用')
       const binding = await this.workerCatalog.resolve(id => this.hostCtx.agentPresets.resolve(id), args.type, existing)
       await this.withAgent(existing.childSessionId, agent => this.assertWorkerPreset(agent, binding))
       if (binding.type === COMMON_WORKER) await this.refreshWorkerModelIfUnavailable(existing.childSessionId, parent)
 
       const active = existing.activeTaskId ? this.taskById(existing.activeTaskId) : undefined
-      const predecessor = active && isUnfinishedTask(active.status) ? active : undefined
+      const predecessor = active && !isTerminal(active.status) ? active : undefined
 
       task = buildTask(args, {
         id: createId('task'),
@@ -1643,7 +1871,10 @@ export class OrchestratorService extends TypertRemoteService {
     return this.serialize(async () => {
       const conv = this.conversationByChild(childSessionId)
       this.requireWorkerExecution(childSessionId, execution, signal)
-      if (!conv || conv.activeTaskId !== execution.origin.taskId) throw new Error('当前派发任务已结束或被接管')
+      const taskId = execution.origin.taskId!
+      if (!conv || conv.archivedAt) throw new Error('当前子会话已无法更新待办')
+      const unreported = !conv.activeTaskId && execution.userInput && !execution.userInput.resumeFrom && !this.taskById(taskId)
+      if (conv.activeTaskId !== taskId && !unreported) throw new Error('当前派发任务已结束或被接管')
       const changes = planScheduleChanges(conv, parsed.data, this.schedulesOf(conv.id))
       for (const item of changes) {
         await this.schedules().put(item.id, item)
@@ -1666,15 +1897,17 @@ export class OrchestratorService extends TypertRemoteService {
     await this.serialize(async () => {
       this.requireWorkerExecution(childSessionId, execution)
       const conv = this.conversationByChild(childSessionId)
-      const task = execution.origin.taskId && this.taskById(execution.origin.taskId)
-      if (!conv || !task || conv.activeTaskId !== task.id || task.status !== 'paused'
-        || task.pauseSource?.eventId !== execution.resumeFrom) throw new Error('当前任务已无法续接')
-      const at = timestamp()
-      const resumed = resumeTask(task, at)
+      if (!conv || conv.archivedAt) throw new Error('当前子会话已无法续接')
+      const taskId = execution.origin.taskId!
+      const previous = conv.activeTaskId === taskId ? this.taskById(taskId) : undefined
+      if (previous?.status !== 'paused' || previous.pauseSource?.eventId !== execution.userInput?.resumeFrom) {
+        throw new Error('当前任务已无法续接')
+      }
+      const task = resumeTask(previous, timestamp())
       try {
-        await this.putPair(activateConversation(conv, task.id, at), resumed)
+        await this.putPair(activateConversation(conv, task.id, task.updatedAt), task)
       } catch (error) {
-        if (this.taskById(task.id)?.revision === resumed.revision) await this.tasks().put(task.id, task)
+        if (this.taskById(task.id)?.revision === task.revision) await this.tasks().put(task.id, previous)
         throw error
       }
     })
@@ -1687,10 +1920,10 @@ export class OrchestratorService extends TypertRemoteService {
       case 'turn/start': executions.start(event.data.turn); return
       case 'user/message': {
         const execution = executions.enter(event.data.id)
-        if (execution?.resumeFrom) {
+        if (execution?.userInput?.resumeFrom) {
           execution.resumeCommit = this.commitWorkerResume(childSessionId, execution)
           void execution.resumeCommit.catch(error => {
-            this.hostCtx.logger.warn(`orchestrator: resume worker task failed: ${String(error)}`)
+            this.hostCtx.logger.warn(`orchestrator: bind Worker user input failed: ${String(error)}`)
           })
         }
         return
@@ -1720,7 +1953,7 @@ export class OrchestratorService extends TypertRemoteService {
         const execution = executions.finish(event.data.turn)
         this.queueScheduleMarkSync()
         if (!execution) return
-        if (!execution.origin.taskId || execution.resumeFrom && !execution.entered) return
+        if (!execution.origin.taskId || execution.userInput && !execution.entered) return
         const cause = execution.revoked ? 'revision' : classifyWorkerTurnEnd(event.data.reason)
         let pause: ReturnType<typeof workerPause>
         if (!cause && event.data.reason?.kind === 'completed' && execution.concludingCalls?.size) {
@@ -1773,7 +2006,7 @@ export class OrchestratorService extends TypertRemoteService {
       if (!execution?.entered || !taskId || this.workerExecutions.get(childSessionId) !== executions) return
       const conv = this.conversationByChild(childSessionId)
       const task = this.taskById(taskId)
-      if (!task || !conv || conv.activeTaskId !== taskId || task.status === 'paused' || !isUnfinishedTask(task.status)) return
+      if (!task || !conv || conv.activeTaskId !== taskId || task.status === 'paused' || isTerminal(task.status)) return
       const pendingRequests = pendingWorkerRequests(requireInteractionCore(this.hostCtx), childSessionId, execution)
         .map(request => ({ requestId: request.requestId, title: request.card.title }))
       if (JSON.stringify(task.pendingRequests ?? []) === JSON.stringify(pendingRequests)) return
@@ -1813,18 +2046,28 @@ export class OrchestratorService extends TypertRemoteService {
     let shouldDeliver = false
     const result = await this.serialize(async () => {
       const conv = this.conversationByChild(childSessionId)
-      if (!conv) throw new Error(`task_${status} is only available in a managed worker`)
+      if (!conv || conv.archivedAt) throw new Error(`task_${status} is only available in a managed worker`)
       this.requireWorkerExecution(childSessionId, execution, exec.signal)
-      const previous = this.taskById(taskId)
+      const stored = this.taskById(taskId)
+      let previous = stored
+      if (!previous && !conv.activeTaskId && execution.userInput && !execution.userInput.resumeFrom) {
+        const prompt = execution.userInput.message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n').trim()
+        previous = createTask({
+          id: taskId, parentSessionId: conv.parentSessionId, conversationId: conv.id, predecessorTaskId: conv.lastTaskId,
+          subject: conv.title, prompt: prompt || '用户在子会话发送了附件', silent: true,
+        })
+        previous = { ...previous, startedAt: previous.createdAt, progressSteps: execution.progressSteps ?? [] }
+      }
       if (!previous || previous.conversationId !== conv.id) throw new Error('当前派发的任务记录不存在')
       const receipt = previous.settlement?.executionId === execution.id ? previous.settlement : undefined
       if (receipt) {
         if (receipt.fingerprint !== fingerprint) throw new Error('本轮任务已结算')
         await this.repairReportedConversation(conv, previous, receipt.conversationRevision)
+        this.workerExecutions.get(childSessionId)?.closeInteractions(execution)
         shouldDeliver = previous.delivery?.state === 'pending'
         return { ok: true as const, status: previous.status, todos: todoProjection(this.schedulesOf(conv.id)) }
       }
-      if (conv.activeTaskId !== taskId) throw new Error('当前派发任务已结束或被接管')
+      if (stored && conv.activeTaskId !== taskId) throw new Error('当前派发任务已结束或被接管')
       if (previous.status === 'paused') throw new Error('当前任务尚未恢复')
       if (input.status === 'completed' && input.uiRef) {
         const display = core.resolveDisplay(childSessionId, input.uiRef)
@@ -1833,7 +2076,8 @@ export class OrchestratorService extends TypertRemoteService {
           throw new Error('uiRef 必须来自当前派发中的 create_ui')
         }
       }
-      if (fingerprint && (previous.status === 'input_required' || pendingWorkerRequests(core, childSessionId, execution).length)) {
+      const pending = (!stored || fingerprint) ? pendingWorkerRequests(core, childSessionId, execution) : []
+      if (fingerprint && (previous.status === 'input_required' || pending.length)) {
         throw new Error('仍有用户请求待答')
       }
       let completedFiles: Map<string, string> | undefined
@@ -1851,32 +2095,49 @@ export class OrchestratorService extends TypertRemoteService {
       if (update.status === 'rejected') throw new Error(`Core 未接受任务状态：${update.message}`)
       this.requireWorkerExecution(childSessionId, execution, exec.signal)
 
-      const taskInput = input.status === 'running' && previous.pendingRequests?.length
-        ? { ...input, status: 'input_required' as const, pendingRequests: previous.pendingRequests }
+      const pendingRequests = stored ? previous.pendingRequests : pending.map(request => ({ requestId: request.requestId, title: request.card.title }))
+      const taskInput = input.status === 'running' && pendingRequests?.length
+        ? { ...input, status: 'input_required' as const, pendingRequests }
         : input.status === 'completed' && reportedArtifacts ? { ...input, artifacts: reportedArtifacts }
         : input
-      const transitioned = gateTaskDelivery(
+      let task = gateTaskDelivery(
         transitionTask(withModelAttribution(previous, execution.model), taskInput),
         this.deliveryToggles(),
       )
+      let next = conv
       if (fingerprint) {
         const artifacts = [...execution.artifacts?.values() ?? []]
           .filter(entry => entry.succeeded && completedFiles?.has(entry.artifact.canonicalPath))
           .map(entry => entry.artifact)
-        const task = {
-          ...transitioned,
+        task = {
+          ...task,
           settlement: { executionId: execution.id, fingerprint, conversationRevision: conv.revision,
             ...(artifacts.length && { artifacts }) },
         }
-        await this.tasks().put(task.id, task)
-        execution.completedFiles = completedFiles && [...completedFiles.keys()]
-        this.workerExecutions.get(childSessionId)?.closeInteractions(execution)
-        await this.putPair(settleConversation(conv, task))
-        shouldDeliver = task.delivery?.state === 'pending'
-      } else {
-        await this.putPair(conv, transitioned)
+        next = settleConversation(conv, task)
+      } else if (!stored) {
+        next = activateConversation(conv.state === 'failed' ? { ...conv, state: 'idle' } : conv, task.id, task.updatedAt)
+        if (task.status === 'input_required') next = awaitingConversation(next, task.updatedAt)
       }
-      return { ok: true as const, status: transitioned.status, todos: todoProjection(this.schedulesOf(conv.id)) }
+      try {
+        if (fingerprint) {
+          await this.tasks().put(task.id, task)
+          execution.completedFiles = completedFiles && [...completedFiles.keys()]
+          if (stored) this.workerExecutions.get(childSessionId)?.closeInteractions(execution)
+        }
+        await this.putPair(next, fingerprint ? undefined : task)
+      } catch (error) {
+        if (!stored && this.taskById(task.id)?.revision === task.revision) {
+          await this.tasks().delete(task.id)
+          execution.completedFiles = undefined
+        }
+        throw error
+      }
+      if (fingerprint) {
+        if (!stored) this.workerExecutions.get(childSessionId)?.closeInteractions(execution)
+        shouldDeliver = task.delivery?.state === 'pending'
+      }
+      return { ok: true as const, status: task.status, todos: todoProjection(this.schedulesOf(conv.id)) }
     })
     if (shouldDeliver) void this.deliverPendingTask(taskId)
     return result
@@ -1904,11 +2165,10 @@ export class OrchestratorService extends TypertRemoteService {
     let outcome: 'manual_stop' | 'revision' | 'failed' | undefined
     await this.serialize(async () => {
       const conv = this.conversationByChild(childSessionId)
-      if (!conv) return
-      if (conv.activeTaskId !== taskId) return
+      if (!conv || conv.archivedAt || conv.activeTaskId !== taskId) return
       const stored = this.taskById(taskId)
       if (!stored) return
-      if (!isUnfinishedTask(stored.status)) {
+      if (isTerminal(stored.status)) {
         if (stored.settlement) await this.repairReportedConversation(conv, stored, stored.settlement.conversationRevision)
         return
       }
@@ -2039,11 +2299,11 @@ export class OrchestratorService extends TypertRemoteService {
       return
     }
     const task = this.taskById(taskId)
-    if (!task || task.silent || task.delivery?.state !== 'pending') {
+    if (!task || task.silent || task.delivery?.state !== 'pending' || this.conversationById(task.conversationId)?.archivedAt) {
       this.acceptedDeliveries.delete(taskId)
       return
     }
-    if (!(terminalTaskStatuses as readonly string[]).includes(task.status)) return
+    if (!isTerminal(task.status)) return
     const revision = task.revision
     const clearPending = async () => {
       if (await this.patchDelivery(taskId, revision, () => undefined)) this.acceptedDeliveries.delete(taskId)
@@ -2072,6 +2332,7 @@ export class OrchestratorService extends TypertRemoteService {
         let delivery = accepted
         if (delivery?.session.deref() !== agent.session) {
           const conv = this.conversationById(task.conversationId)
+          if (conv?.archivedAt) return
           if (task.uiRef && (!conv || !requireInteractionCore(this.hostCtx).grantDisplay(conv.childSessionId, task.uiRef, task.parentSessionId))) {
             throw new Error('Core 展示授权失败')
           }
@@ -2112,11 +2373,20 @@ export class OrchestratorService extends TypertRemoteService {
   private async recoverDeliveries(): Promise<void> {
     try {
       await this.ready
+      for (const [, conv] of this.conversations().entries()) {
+        if (!conv.archivePending) continue
+        await this.serialize(async () => {
+          const current = this.conversationById(conv.id)
+          if (current?.archivePending) await this.recoverArchive(current)
+        }).catch(error => {
+          this.hostCtx.logger.warn(`orchestrator: recover archive ${conv.id} failed: ${String(error)}`)
+        })
+      }
       const pending = [...this.tasks().entries()]
         .map(([, task]) => task)
         .filter(task => !task.silent
           && task.delivery?.state === 'pending'
-          && (terminalTaskStatuses as readonly string[]).includes(task.status))
+          && isTerminal(task.status))
       for (const task of pending) await this.deliverPendingTask(task.id)
     } catch (error) {
       this.hostCtx.logger.warn(`orchestrator: recover deliveries failed: ${String(error)}`)
@@ -2127,13 +2397,27 @@ export class OrchestratorService extends TypertRemoteService {
   private async recoverRuntimeState(): Promise<void> {
     await this.serialize(async () => {
       const now = timestamp()
-      for (const [, conv] of this.conversations().entries()) {
+      for (const [, stored] of this.conversations().entries()) {
+        let conv = stored
+        if (stored.archivePending) {
+          try {
+            await this.recoverArchive(stored)
+            conv = this.conversationById(stored.id)!
+          } catch (error) {
+            // 已提交的原生归档不会再执行，交给定期恢复补写。无法确认时不能跳过启动恢复。
+            const registry = this.hostCtx.get('workspaceRegistry')
+            if (!registry?.archivedSessionIds.includes(stored.childSessionId as SessionId)) throw error
+            this.hostCtx.logger.warn(`orchestrator: defer archive recovery for ${stored.id}: ${String(error)}`)
+            continue
+          }
+        }
+        if (conv.archivedAt) continue
         try { this.workerCatalog.validateSavedBinding(conv) }
         catch (error) {
           const reason = String(error)
           this.hostCtx.logger.warn(`orchestrator: cannot recover ${conv.id}: ${reason}`)
-          for (const [, task] of this.tasks().entries()) {
-            if (task.conversationId !== conv.id || !isUnfinishedTask(task.status)) continue
+          for (const task of this.tasksOf(conv.id)) {
+            if (isTerminal(task.status)) continue
             await this.tasks().put(task.id, gateTaskDelivery(failTask(task, reason, now, { reasonCode: 'configuration' }), this.deliveryToggles()))
           }
           await this.conversations().put(conv.id, { ...failConversation(conv, now), activeTaskId: null })
@@ -2149,7 +2433,7 @@ export class OrchestratorService extends TypertRemoteService {
           }
           continue
         }
-        if (!isUnfinishedTask(active.status)) {
+        if (isTerminal(active.status)) {
           // The task row can reach a terminal state before the conversation row is updated.
           await this.putPair(settleConversation(conv, active, now), active)
           continue
@@ -2199,7 +2483,7 @@ export class OrchestratorService extends TypertRemoteService {
           continue
         }
 
-        if ((activeTaskStatuses as readonly string[]).includes(active.status)) {
+        if (isActiveTask(active.status)) {
           const nextTask = interruptTaskAfterRestart(active, now)
           const nextConv = settleConversation(conv, nextTask, now)
           await this.putPair(nextConv, nextTask)
@@ -2207,9 +2491,9 @@ export class OrchestratorService extends TypertRemoteService {
       }
       // 定时 Task 可能与另一个 activeTask 并存；主循环只处理 active/last，其余未完成任务也要恢复。
       for (const [, task] of this.tasks().entries()) {
-        if (!isUnfinishedTask(task.status)) continue
+        if (isTerminal(task.status)) continue
         const conv = this.conversationById(task.conversationId)
-        if (conv?.activeTaskId === task.id) continue
+        if (conv?.archivedAt || conv?.activeTaskId === task.id) continue
         const interrupted = interruptTaskAfterRestart(task, now)
         await this.tasks().put(task.id, interrupted)
         if (conv && !conv.activeTaskId && conv.lastTaskId === task.id) {

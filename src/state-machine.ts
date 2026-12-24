@@ -1,6 +1,5 @@
 import type { BlockReasonCode, ConversationRecord, DeliveryToggles, TaskRecord, TaskStatus, TaskRunningInput, TaskCompletedInput, TaskFailedInput } from './types.ts'
-import { defaultDeliveryToggles, terminalTaskStatuses } from './types.ts'
-import { isUnfinishedTask } from './task-lifecycle.ts'
+import { activeTaskStatuses, defaultDeliveryToggles, terminalTaskStatuses } from './types.ts'
 
 export class StateError extends Error {
   constructor(public code: string, message: string) {
@@ -9,9 +8,10 @@ export class StateError extends Error {
   }
 }
 
+const activeTransitions = ['running', 'input_required', 'paused', ...terminalTaskStatuses] as const
 const transitions: Record<TaskStatus, readonly TaskStatus[]> = {
-  queued: ['running', 'input_required', 'paused', 'completed', 'failed', 'interrupted'],
-  running: ['running', 'input_required', 'paused', 'completed', 'failed', 'interrupted'],
+  queued: activeTransitions,
+  running: activeTransitions,
   input_required: ['running', 'input_required', 'paused'],
   paused: ['running', 'failed', 'interrupted'],
   completed: [],
@@ -23,8 +23,12 @@ export function canTransition(from: TaskStatus, to: TaskStatus): boolean {
   return transitions[from].includes(to)
 }
 
+export function isActiveTask(status: TaskStatus): boolean {
+  return activeTaskStatuses.some(value => value === status)
+}
+
 export function isTerminal(status: TaskStatus): boolean {
-  return (terminalTaskStatuses as readonly TaskStatus[]).includes(status)
+  return terminalTaskStatuses.some(value => value === status)
 }
 
 export type WorkerTurnEndCause = 'manual_stop' | 'revision'
@@ -108,7 +112,7 @@ export function settleConversation(
   task: TaskRecord,
   at = new Date().toISOString(),
 ): ConversationRecord {
-  const state = task.status === 'completed' || task.status === 'failed' || task.status === 'interrupted'
+  const state = isTerminal(task.status)
     // Worker 上报失败/中断时，持久子会话本身仍可复用；Host 致命错误会再 failConversation。
     ? 'idle'
     : task.status === 'input_required'
@@ -168,11 +172,6 @@ export function gateTaskDelivery(task: TaskRecord, toggles: DeliveryToggles | un
   return rest
 }
 
-/** 状态上报成功后是否直接结束本轮推理：终态（completed/failed）全部结束，其余继续。 */
-export function statusConcludesTurn(status: string | undefined): boolean {
-  return status === 'completed' || status === 'failed'
-}
-
 /** 任务状态变化及 Core 待答投影。 */
 export type TaskTransitionInput =
   | ({ status: 'running' } & TaskRunningInput)
@@ -214,7 +213,7 @@ export function failTask(
   at = new Date().toISOString(),
   options: { reasonCode?: BlockReasonCode } = {},
 ): TaskRecord {
-  if (!isUnfinishedTask(task.status)) return task
+  if (isTerminal(task.status)) return task
   return {
     ...touch(endPause(task, at), at),
     status: 'failed',
@@ -229,7 +228,7 @@ export function failTask(
 
 /** 进程重启时任务仍在运行：保留进展并标记中断，不冒充用户提问；恢复后可在同一子会话继续。 */
 export function interruptTaskAfterRestart(task: TaskRecord, at = new Date().toISOString()): TaskRecord {
-  if (!isUnfinishedTask(task.status)) return task
+  if (isTerminal(task.status)) return task
   return {
     ...touch(endPause(task, at), at),
     status: 'interrupted',
@@ -243,7 +242,7 @@ export function interruptTaskAfterRestart(task: TaskRecord, at = new Date().toIS
 
 /** 改单/补充需求时旧任务进入 interrupted；手动停止若需通知，由调用方补 delivery。 */
 export function interruptTaskForRevision(task: TaskRecord, reason: string, at = new Date().toISOString()): TaskRecord {
-  if (!isUnfinishedTask(task.status)) return task
+  if (isTerminal(task.status)) return task
   return {
     ...touch(endPause(task, at), at),
     status: 'interrupted',

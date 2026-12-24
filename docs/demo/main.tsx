@@ -125,9 +125,10 @@ function App() {
   const [preview, setPreview] = useState<Preview>()
   const state = useSyncExternalStore(demo.subscribe, demo.getSnapshot)
   const route = useSyncExternalStore(subscribeRoute, () => location.hash)
-  const child = route === '#/history/' + childId
-  const notes = route === '#/history/' + notesId
+  const child = route === '#/history/' + childId && demo.hasSession(childId)
+  const notes = route === '#/history/' + notesId && demo.hasSession(notesId)
   const history = child || notes
+  const reply = state.task.result ?? (state.task.status === 'interrupted' ? '季度经营汇报已归档。' : '好，我先整理数据和汇报大纲。')
   const previewTitle = preview?.kind === 'file' ? preview.name : '可视化'
   const openPreview = (resource: Preview) => { setPreview(resource); setView('preview') }
   function restart(scenario: Parameters<typeof demo.restart>[0]) {
@@ -167,7 +168,7 @@ function App() {
           <div className="demo-message">提取会议决议与负责人。</div><p>整理了 3 项待办。</p>
         </div> : <div className="demo-thread">
           <div className="demo-message">{state.task.prompt}</div>
-          <p className="demo-lead-reply"><LeadAvatar />{state.task.result ?? '好，我先整理数据和汇报大纲。'}</p>
+          <p className="demo-lead-reply"><LeadAvatar />{reply}</p>
         </div>}
         <aside className="demo-panel demo-board" aria-label="主会话任务看板" hidden={history || view === 'preview'}>
           <Board view={view === 'sched' ? 'sched' : 'board'} visible={!history && view !== 'preview'}

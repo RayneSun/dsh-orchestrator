@@ -1,15 +1,16 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { Board } from '../src/client/Board.tsx'
 import { LatestTask, ProgressSummary } from '../src/client/board/latest-task.tsx'
 import { describe, expect, it, vi } from 'vitest'
 import { createConversation, createTask, snapshotResultSchema } from '../src/types.ts'
 import { indexSnapshot, pausedTarget, timeline } from '../src/client/board/projection.ts'
 import { questionClient } from '../src/client/interaction.ts'
-import { createNavigation } from '../src/client/navigation.ts'
-import { createResources, PresentedDownload } from '../src/client/board/resources.tsx'
+import { createBoardView, createNavigation } from '../src/client/navigation.ts'
+import { ArtifactCard, createResources, PresentedDownload } from '../src/client/board/resources.tsx'
 import { installCitations, sourceForTurn } from '../src/client/delivery-source.tsx'
 import * as board from '../src/client/board/use-board.ts'
-import { installPresetRedirect } from '../src/client/preset-redirect.tsx'
+import { installLeadSurfaces, sidebarSessions } from '../src/client/lead-surfaces.tsx'
 import { LEAD_PRESET } from '../src/workers/catalog.ts'
 
 const lead = 'lead'
@@ -24,6 +25,13 @@ const snapshot = (tasks: unknown[], conversations: unknown[] = [conv], schedules
   snapshotResultSchema.parse({ conversations, tasks, schedules })
 
 describe('主控 Web 会话投影', () => {
+  it('制品按真实路径使用原生文件图标，显示名不参与类型判断', () => {
+    const path = '交付/USB 协议介绍.PPTX'
+    const html = renderToStaticMarkup(createElement(ArtifactCard, { path, label: '汇报文件', run: vi.fn() }))
+    expect(html).toContain(`data-file-type-path="${path}" width="20" height="20"`)
+    expect(html).toContain('<strong>汇报文件</strong><small>PPTX</small>')
+  })
+
   const question = { taskId: task.id, sessionId: child, requestId: 'q', title: '确认' }
 
   it('只有本窗口首次提交成功可等待暂停，不改变共享 Core 客户端', async () => {
@@ -108,7 +116,7 @@ function host() {
     workspaces: {list: store({phase:'ready', items:[{workspaceId:'w', sessionIds:[lead,child], createdAt:updatedAt}], archivedSessionIds:[] as string[]})},
     uiWorkspace: { openSession: vi.fn(), startSession: vi.fn(), connectWorkspace: vi.fn(async () => lead) },
     sidebarRight: {mounted, openTab: vi.fn(), openResource: vi.fn(), openContent: vi.fn()},
-    remote: { orchestrator: {openLead:vi.fn(async () => ({ok:true as const,value:{sessionId:lead}}))}, workspaceFiles: {stat: vi.fn(async () => ({ok:true,value:{absolutePath:'/work/汇报 1.md'}}))} },
+    remote: { orchestrator: {leadBinding:vi.fn(async () => ({ok:true as const,value:{sessionId:lead}})),openLead:vi.fn(async () => ({ok:true as const,value:{sessionId:lead}}))}, workspaceFiles: {stat: vi.fn(async () => ({ok:true,value:{absolutePath:'/work/汇报 1.md'}}))} },
   }
   return {ctx, navigation: createNavigation(ctx), current, mounted}
 }
@@ -189,6 +197,68 @@ describe('主控接管和原生资源', () => {
     navigation.dispose()
   })
 
+  it.each([lead, child])('从全页面板返回司南，先关闭面板再等右栏挂载（原会话 %s）', async selected => {
+    const { ctx, navigation, current, mounted } = host()
+    current.set({ key: selected })
+    mounted.set(undefined)
+    const opening = navigation.openLead()
+    await Promise.resolve()
+    expect(ctx.layout.selectPanel).toHaveBeenCalledExactlyOnceWith(null)
+    if (selected === lead) expect(ctx.uiWorkspace.openSession).not.toHaveBeenCalled()
+    else {
+      expect(ctx.uiWorkspace.openSession).toHaveBeenCalledExactlyOnceWith(lead)
+      current.set({ key: lead })
+    }
+    expect(ctx.sidebarRight.openTab).not.toHaveBeenCalled()
+    mounted.set(lead)
+    await opening
+    expect(ctx.sidebarRight.openTab).toHaveBeenCalledExactlyOnceWith('orchestratorBoard', {
+      params: { sessionId: lead, view: 'board' },
+    })
+    navigation.dispose()
+  })
+
+  it('冷启动等主会话与右栏均就绪才恢复一次，普通会话不被抢占', async () => {
+    const { ctx, navigation, mounted } = host()
+    mounted.set(undefined)
+    navigation.start()
+    await Promise.resolve()
+    expect(ctx.sidebarRight.openTab).not.toHaveBeenCalled()
+    mounted.set(lead)
+    mounted.set(lead)
+    expect(ctx.sidebarRight.openTab).not.toHaveBeenCalled()
+    await Promise.resolve()
+    expect(ctx.sidebarRight.openTab).toHaveBeenCalledOnce()
+    expect(ctx.remote.orchestrator.openLead).not.toHaveBeenCalled()
+    navigation.dispose()
+    const regular = host()
+    regular.current.set({ key: child })
+    regular.navigation.start()
+    await Promise.resolve()
+    regular.current.set({ key: lead })
+    expect(regular.ctx.sidebarRight.openTab).not.toHaveBeenCalled()
+    expect(regular.ctx.uiWorkspace.openSession).not.toHaveBeenCalled()
+    regular.navigation.dispose()
+  })
+
+  it('同步期间点击只排队一次，列表可用后再请求绑定，卸载清理等待', async () => {
+    const { ctx, navigation } = host()
+    const list = ctx.sessions.list
+    const ready = list.getSnapshot()
+    list.set({ ...ready, phase: 'loading' })
+    const opening = navigation.openLead()
+    expect(navigation.openLead()).toBe(opening)
+    expect(ctx.remote.orchestrator.openLead).not.toHaveBeenCalled()
+    list.set(ready)
+    await opening
+    expect(ctx.remote.orchestrator.openLead).toHaveBeenCalledOnce()
+    list.set({ ...ready, phase: 'loading' })
+    const next = navigation.openLead()
+    navigation.dispose()
+    await expect(next).rejects.toThrow('取消')
+    expect(list.listeners.size).toBe(0)
+  })
+
   it('DSH 自动选中空白主控时优先复用有内容的主控', async () => {
     const {ctx, navigation, current, mounted} = host()
     const list = ctx.sessions.list.getSnapshot()
@@ -215,6 +285,7 @@ describe('主控接管和原生资源', () => {
     expect(navigation.openLead()).toBe(one)
     await Promise.resolve()
     expect(ctx.remote.orchestrator.openLead).toHaveBeenCalledOnce()
+    expect(ctx.remote.orchestrator.openLead).toHaveBeenCalledWith({})
     expect(ctx.uiWorkspace.connectWorkspace).not.toHaveBeenCalled()
     expect(ctx.uiWorkspace.openSession).toHaveBeenCalledOnce()
     current.set({key:'elsewhere'})
@@ -274,7 +345,7 @@ describe('主控接管和原生资源', () => {
       const summary = current.status === 'running' || current.status === 'queued'
         ? renderToStaticMarkup(createElement(ProgressSummary, { task: current })) : ''
       return summary + renderToStaticMarkup(createElement(LatestTask, {
-        task: current, interaction: {} as never, file: () => null, display: vi.fn(),
+        task: current, status: current.status, interaction: {} as never, file: () => null, display: vi.fn(),
       }))
     }
     expect(render({status: 'queued'})).toContain('正在等待任务启动')
@@ -287,6 +358,37 @@ describe('主控接管和原生资源', () => {
     const final = render({...progress, result: '收入明细已生成'})
     expect(final).toContain('收入明细已生成')
     expect(final).not.toContain('已核对专线收入')
+  })
+
+  it('待答替换进度，展开和折叠都不会显示旧摘要或步骤', () => {
+    const state = createBoardView()
+    const running = { ...task, status: 'running', header: '开始策划', progressNote: '正在整理大纲',
+      progressSteps: [{ content: '核对原始需求', status: 'in_progress' }] }
+    const render = () => renderToStaticMarkup(createElement(Board, {
+      view: 'board', state, sessionId: lead, interaction: {},
+    } as Parameters<typeof Board>[0]))
+    const view = vi.spyOn(board, 'useBoard')
+    try {
+      const setTask = (current: object) => view.mockReturnValue({
+        data: indexSnapshot(snapshot([current]), lead), error: undefined, refresh: { current: undefined },
+      })
+      state.collapsed.set(conv.id, false)
+      setTask(running)
+      expect(render()).toContain('class="dsho-activity"><div class="dsho-progress"')
+      expect(render()).toContain('执行步骤')
+
+      // 待答可能先于原始任务状态刷新，优先使用投影后的看板状态。
+      setTask({ ...running, pendingRequests: [{ requestId: 'q', title: '确认 PPT 大纲' }] })
+      for (const collapsed of [false, true]) {
+        state.collapsed.set(conv.id, collapsed)
+        const html = render()
+        expect(html).toContain('class="dsho-activity"><button')
+        expect(html).toContain('确认 PPT 大纲')
+        expect(html).not.toMatch(/正在整理大纲|开始策划|核对原始需求|执行步骤|dsho-progress/)
+      }
+    } finally {
+      view.mockRestore()
+    }
   })
 
   const process = { kind: 'turn-process', data: { turn: 1 } }
@@ -310,27 +412,58 @@ describe('主控接管和原生资源', () => {
     component: () => createElement('button', null, kind),
   }))
 
-  it('主控模式的图标仅跟随主控预设，保留原生模式选择器、标题和普通预设', () => {
+  it('左栏和搜索只排除绑定 ID，其他主会话、子会话及原始索引均保留', () => {
+    const list = { ids: [lead, child, 'old'], byId: { lead: {}, child: {}, old: {} } }
+    expect(sidebarSessions(list, null)).toBe(list)
+    expect(sidebarSessions(list, lead)).toEqual({ ids: [child, 'old'], byId: { child: {}, old: {} } })
+    expect(list.ids).toContain(lead)
+    expect(list.byId.lead).toBeDefined()
+  })
+
+  it('原生预设和默认设置过滤司南，保留其他选项与标题。卸载后恢复原生消息底栏', () => {
     const register = vi.fn((_options, _component) => vi.fn())
+    const footer = { module: '@deepseek-ai/dsh-client-ui-chat', children: {}, options: { key: 'turn-tail' },
+      component: (props: any) => createElement('span', null, props.useAccess('session/fork') ? '分叉' : '受保护') }
+    const original = footer.component
+    const settings = { module: '@deepseek-ai/dsh-client-ui-agent-preset', options: { id: 'agent-presets' },
+      component: (props: any) => createElement('span', null, props.useAgentPresetSection(
+        state => state.rows.map(row => row.id).join(','))) }
+    const label = { module: settings.module, options: { id: 'agent-preset' },
+      component: () => createElement('span', null, '原生模式') }
+    const originalSettings = settings.component
     const slots = {
       inject: (_: string, run: () => unknown) => run(), subscribe: () => vi.fn(), register,
-      entries: (name: string) => [{
-        module: '@deepseek-ai/dsh-client-ui-agent-preset',
-        options: { id: name === 'conversation.hero.agentPreset' ? undefined : 'agent-preset' },
-        component: () => createElement('span', null, '原生模式'),
-      }],
+      entries: (name: string) => ({
+        'conversation.chat.node': [footer],
+        'settings.section': [settings],
+        'conversation.session.header.actions': [label],
+        'conversation.hero.agentPreset': [{ module: settings.module, options: {},
+          component: (props: any) => createElement('span', null, props.useAgentPresetSeat(
+            state => state.options.map(row => row.id).join(','))) }],
+      })[name] ?? [],
     }
-    const dispose = installPresetRedirect(slots, { openLead: vi.fn() }, props => props.preset)
-    expect(register).toHaveBeenCalledTimes(3)
-    for (const [, View] of register.mock.calls) {
+    const { navigation } = host()
+    const dispose = installLeadSurfaces(slots, navigation.binding, props => props.preset)
+    expect(register).toHaveBeenCalledOnce()
+    expect(register.mock.calls[0][0].name).toBe('conversation.hero.agentPreset')
+    const rows = [LEAD_PRESET, 'standard', 'worker'].map(id => ({ id }))
+    for (const [opt, View] of [...register.mock.calls, [{ name: 'settings.section' }, settings.component],
+      [{ name: 'conversation.session.header.actions' }, label.component]] as const) {
       const render = (preset: string) => renderToStaticMarkup(createElement(View, {
-        preset, useAgentPresetSeat: (select: Function) => select({ current: preset }),
+        preset, useAgentPresetSeat: (select: Function) => select({ current: preset, options: rows }),
+        useAgentPresetSection: (select: Function) => select({ rows }),
       }))
-      expect(render(LEAD_PRESET)).toContain('data-lead="true"><span>原生模式</span>')
-      expect(render('may-orchestrator-worker')).not.toContain('data-lead="true"')
-      expect(render('standard')).toContain('原生模式')
+      if (opt.name === 'conversation.session.header.actions') expect(render(LEAD_PRESET)).toContain('data-lead="true"')
+      else expect(render('standard')).toBe('<span>standard,worker</span>')
+      if (opt.name === 'conversation.hero.agentPreset') expect(render(LEAD_PRESET)).toBe('')
     }
+    const tail = (preset: string) => renderToStaticMarkup(createElement(footer.component, { preset, useAccess: () => true }))
+    expect(tail(LEAD_PRESET)).toContain('受保护')
+    expect(tail('worker')).toContain('分叉')
     dispose()
+    expect(footer.component).toBe(original)
+    expect(settings.component).toBe(originalSettings)
+    navigation.dispose()
   })
 
   function setupChatRows() {
@@ -344,6 +477,26 @@ describe('主控接管和原生资源', () => {
     }
     return { render, dispose }
   }
+
+  it('归档来源不再占用会话列表，历史回投保留标题且不能跳转', () => {
+    const { render, dispose } = setupChatRows()
+    const data = indexSnapshot(snapshotResultSchema.parse({
+      ...snapshot([], []),
+      archivedSources: [{ id: conv.id, parentSessionId: lead, childSessionId: child,
+        title: conv.title, messageIds: [delivery.messageId] }],
+    }), lead)
+    const view = vi.spyOn(board, 'useBoard').mockReturnValue({ data, error: undefined, refresh: { current: vi.fn() } })
+    try {
+      expect(data.rows).toHaveLength(0)
+      const row = render(process, { trigger })
+      expect(row).toContain('经营汇报 · 已归档')
+      expect(row).not.toContain('<button type="button" class="dsho-source')
+      expect(render(trigger, { trigger })).toBe('')
+    } finally {
+      view.mockRestore()
+      dispose()
+    }
+  })
 
   it('回投时折叠按钮与普通回复同序，子会话入口紧随其后且只出现一次', () => {
     const { render, dispose } = setupChatRows()

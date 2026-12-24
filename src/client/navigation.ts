@@ -28,14 +28,15 @@ export function createBoardView() {
 }
 export type BoardView = ReturnType<typeof createBoardView>
 
-type Session = { updatedAt: number; projectionValues?: { agentPreset?: string } }
-type Workspace = { workspaceId: string; sessionIds: string[]; createdAt: string }
+type Session = { projectionValues?: { agentPreset?: string } }
 type Store<T> = { getSnapshot(): T; subscribe(listener: () => void): () => void }
 interface Host {
-  layout: { toggleSidebar(): void; selectPanel(id: null): void }
-  remote: { orchestrator: { openLead(input: {workspaceId?: string}): Promise<{ok:true; value:{sessionId:string}} | {ok:false; error?:{message?:string}}> } }
+  layout: { toggleSidebar(): void; selectPanel(id: null): void; panelInfo?: Store<{activePanelId: string | null}> }
+  remote: { orchestrator: {
+    leadBinding(input: {}): Promise<{ok: true; value: {sessionId: string | null}} | {ok: false}>
+    openLead(input: {}): Promise<{ok:true; value:{sessionId:string}} | {ok:false; error?:{message?:string}}> } }
   sessions: { refresh(): Promise<unknown>; list: Store<{phase: string; byId: Record<string, Session>}> }
-  workspaces: { list: Store<{phase: string; items: Workspace[]; archivedSessionIds: string[]}> }
+  workspaces: { list: Store<{phase: string; archivedSessionIds: string[]}> }
   uiWorkspace: {
     openSession(id: string): void
   }
@@ -57,6 +58,77 @@ export function createNavigation(ctx: Host) {
   let cancel: (() => void) | undefined
   let slide: ViewTransition | undefined
   let disposed = false
+
+  let bound: string | null | undefined
+  let restoring = true
+  const listeners = new Set<() => void>()
+  const cleanups: (() => void)[] = []
+  const lifetime = new AbortController()
+  function setBinding(id: string | null) {
+    if (disposed || bound === id) return
+    bound = id
+    for (const listener of listeners) listener()
+    restore()
+  }
+  const binding = {
+    snapshot: () => bound,
+    subscribe(fn: () => void) { listeners.add(fn); return () => { listeners.delete(fn) } },
+  }
+
+  // 只在宿主实际恢复固定会话时打开看板，不替换普通会话和全页功能。
+  function restore() {
+    if (!restoring || disposed || bound === undefined || !selected()) return
+    if (bound !== selected() || ctx.layout.panelInfo?.getSnapshot().activePanelId) {
+      restoring = false
+      return
+    }
+    if (!bound || !ready(bound) || ctx.sessions.list.getSnapshot().byId[bound]?.projectionValues?.agentPreset !== LEAD_PRESET) return
+    // mounted 会先于 RC3 右栏实例完成赋值。等待本轮挂载结束，并复查当前会话。
+    const id = bound
+    queueMicrotask(() => {
+      if (disposed || !restoring || !ready(id) || ctx.layout.panelInfo?.getSnapshot().activePanelId) return
+      restoring = false
+      show(id, 'board')
+    })
+  }
+
+  let reading = false
+  async function readBinding() {
+    if (reading || disposed || bound) return
+    reading = true
+    try {
+      const reply = await ctx.remote.orchestrator.leadBinding({})
+      if (reply.ok && !bound) setBinding(reply.value.sessionId)
+    } catch { /* 断线时保留当前视图，由重连事件重新读取。 */ }
+    finally { reading = false }
+  }
+
+  function start() {
+    cleanups.push(current.subscribe(restore), mounted.subscribe(restore), ctx.sessions.list.subscribe(restore))
+    void readBinding()
+  }
+
+  function waitForLists() {
+    const synced = () => ctx.workspaces.list.getSnapshot().phase === 'ready' && ctx.sessions.list.getSnapshot().phase === 'ready'
+    if (synced()) return
+    return new Promise<void>((resolve, reject) => {
+      const finish = (error?: Error) => {
+        stopSpaces()
+        stopSessions()
+        clearTimeout(timer)
+        lifetime.signal.removeEventListener('abort', abort)
+        if (error) reject(error)
+        else resolve()
+      }
+      const abort = () => finish(Error('会话切换已取消'))
+      const check = () => { if (synced()) finish() }
+      const stopSpaces = ctx.workspaces.list.subscribe(check)
+      const stopSessions = ctx.sessions.list.subscribe(check)
+      const timer = setTimeout(() => finish(Error('会话同步超时，请重试')), 12000)
+      lifetime.signal.addEventListener('abort', abort, { once: true })
+      check()
+    })
+  }
 
   const unsubscribe = current.subscribe(() => {
     if (origin && selected() !== origin.child && !cancel) origin = undefined
@@ -125,22 +197,22 @@ export function createNavigation(ctx: Host) {
   }
 
   async function openLead() {
+    restoring = false
+    const waiting = waitForLists()
+    if (waiting) await waiting
+    if (disposed) return
     const id = selected()
-    const spaces = ctx.workspaces.list.getSnapshot()
-    const sessions = ctx.sessions.list.getSnapshot()
-    if (spaces.phase !== 'ready' || sessions.phase !== 'ready') throw Error('会话同步中，请稍后再试')
-    const { byId } = sessions
-    const active = spaces.items.find(w => id && w.sessionIds.includes(id))
-    const recent = (w: Workspace) => w.sessionIds.reduce((t, key) => Math.max(t, byId[key]?.updatedAt ?? 0), 0) || Date.parse(w.createdAt)
-    const workspace = active ?? [...spaces.items].sort((a, b) => recent(b) - recent(a))[0]
-    const result = await ctx.remote.orchestrator.openLead({ workspaceId: workspace?.workspaceId })
+    const result = await ctx.remote.orchestrator.openLead({})
     if (result.ok === false) throw Error(result.error?.message || NAVI_OPEN_ERROR)
     const target = result.value.sessionId
-    if (byId[target]?.projectionValues?.agentPreset !== LEAD_PRESET) await ctx.sessions.refresh()
-    if (disposed || (selected() !== id && selected() !== target)) return
+    if (disposed) return
+    setBinding(target)
+    if (ctx.sessions.list.getSnapshot().byId[target]?.projectionValues?.agentPreset !== LEAD_PRESET) await ctx.sessions.refresh()
+    if (disposed || (id && selected() !== id && selected() !== target)) return
+    // 自动化任务等全页面板会卸载会话右栏，即使当前选中的就是司南也要先退出面板。
+    ctx.layout.selectPanel(null)
     await navigate(target)
     if (disposed || !ready(target)) return
-    ctx.layout.selectPanel(null)
     if (typeof document !== 'undefined' && document.querySelector('.dsho-launcher[data-wide=true]:not([data-sidebar-collapsed] *)')) ctx.layout.toggleSidebar()
     show(target, 'board')
   }
@@ -151,7 +223,7 @@ export function createNavigation(ctx: Host) {
   }
 
   return {
-    ready,
+    ready, start, binding, readBinding,
     mode(id: string) { return origin?.child === id ? (origin.paused ? 'paused' : 'conversation') : undefined },
     enterChild(lead: string, conv: Conversation) {
       if (!ready(lead) || conv.parentSessionId !== lead || !conv.childSessionId || conv.childSessionId === lead) {
@@ -171,7 +243,17 @@ export function createNavigation(ctx: Host) {
       const { lead } = origin
       await switchView('back', () => navigate(lead))
     },
-    dispose() { disposed = true; slide?.skipTransition(); cancel?.(); unsubscribe(); views.clear(); origin = undefined },
+    dispose() {
+      disposed = true
+      lifetime.abort()
+      slide?.skipTransition()
+      cancel?.()
+      unsubscribe()
+      for (const stop of cleanups) stop()
+      listeners.clear()
+      views.clear()
+      origin = undefined
+    },
   }
 }
 export type Navigation = ReturnType<typeof createNavigation>

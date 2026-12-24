@@ -5,9 +5,11 @@ import {
   askUser, DECISION_RENDERER, finishResult, outlineHandoff, parseDecisionAnswer, reportOutlinePause,
 } from '@demo-ppt/lib/interaction.mjs'
 import {
-  activateConversation, awaitingConversation, pauseConversation, pauseTask, resumeTask, settleConversation, transitionTask,
+  activateConversation, awaitingConversation, interruptTaskForRevision, pauseConversation, pauseTask,
+  resumeTask, settleConversation, transitionTask,
 } from '../../src/state-machine.ts'
 import { taskPausedEvent, taskPauseInput } from '../../src/interaction.ts'
+import type { ArchiveConversationRequest } from '../../src/remote.ts'
 import { createConversation, createTask, snapshotResultSchema, type ConversationRecord, type TaskRecord } from '../../src/types.ts'
 
 export const leadId = 'demo-main'
@@ -45,6 +47,7 @@ function fresh(scenario: DemoScenario) {
   const task = scenario === 'progress' ? running
     : transitionTask(running, { status: 'input_required', pendingRequests: [] }, at)
   return {
+    archived: [] as string[],
     runId: crypto.randomUUID(),
     task,
     conv: scenario === 'outline' ? awaitingConversation(active, at) : active,
@@ -57,8 +60,16 @@ function fresh(scenario: DemoScenario) {
 type DemoState = ReturnType<typeof fresh>
 const demoListeners = new Set<() => void>()
 const notify = () => { for (const listener of demoListeners) listener() }
+function applyArchive(value: DemoState): DemoState {
+  if (!value.archived.includes(value.conv.id)) return value
+  const task = interruptTaskForRevision(value.task, '子会话已归档')
+  return task === value.task ? value : { ...value, task, conv: settleConversation(value.conv, task) }
+}
 function read(): DemoState | undefined {
-  try { return JSON.parse(localStorage.getItem(storageKey) ?? 'null') ?? undefined }
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey) ?? 'null')
+    if (saved) return applyArchive({ archived: [], ...saved })
+  }
   catch { return undefined }
 }
 let state = read() ?? fresh('progress')
@@ -172,9 +183,14 @@ export const orchestrator = {
     } else if (task.status === 'completed') {
       task = { ...task, artifacts: [state.outline.file], uiRef: resultDisplay.uiRef }
     }
+    const archived = new Set(state.archived)
     const value = snapshotResultSchema.parse(parentSessionId === leadId ? {
-      conversations: [convView(state.conv), convView(notesConv)],
-      tasks: [taskView(task), taskView(notesTask)],
+      conversations: [convView(state.conv), convView(notesConv)].filter(conv => !archived.has(conv.id)),
+      tasks: [taskView(task), taskView(notesTask)].filter(item => !archived.has(item.conversationId)),
+      archivedSources: archived.has(state.conv.id) ? [{
+        id: state.conv.id, title, parentSessionId: leadId, childSessionId: state.conv.childSessionId,
+        workspaceDir: state.conv.workspaceDir, messageIds: [],
+      }] : [],
       schedules: [{
         id: scheduleId, conversationId: state.conv.id, parentSessionId: leadId,
         conversationTitle: title, title: '季度经营汇报会', status: state.scheduleStatus, priority: 'P1',
@@ -185,6 +201,15 @@ export const orchestrator = {
     } : { conversations: [], tasks: [], schedules: [] })
     return { ok: true as const, value }
   },
+  async archiveConversation({ parentSessionId, conversationId, revision }: ArchiveConversationRequest) {
+    if (parentSessionId !== leadId) return { ok: false, error: { message: '无法访问该子会话' } }
+    if (state.archived.includes(conversationId)) return { ok: true }
+    const conv = [state.conv, notesConv].find(item => item.id === conversationId)
+    if (!conv || conv.revision !== revision) return { ok: false, error: { message: '子会话已变化，请重新确认' } }
+    update(applyArchive({ ...state, archived: [...state.archived, conversationId] }))
+    if (conversationId === state.conv.id) syncQuestion()
+    return { ok: true }
+  },
   async setScheduleStatus({ scheduleId: id, status }: { scheduleId: string; status: 'pending' | 'done' }) {
     if (id !== scheduleId) return { ok: false, error: { message: '找不到示例日程' } }
     update({ scheduleStatus: status })
@@ -193,6 +218,10 @@ export const orchestrator = {
 }
 
 export const demo = {
+  hasSession(id: string) {
+    const conv = [state.conv, notesConv].find(item => item.childSessionId === id)
+    return !!conv && !state.archived.includes(conv.id)
+  },
   getSnapshot: () => state,
   requestId: () => currentRequestId,
   subscribe(listener: () => void) {
@@ -219,7 +248,9 @@ export const demo = {
     })
   },
   async saveOutline(value: string, expected: number, runId: string) {
-    if (state.runId !== runId || state.outline.revision !== expected) throw new Error('大纲已更新，请刷新后重试')
+    if (state.task.status !== 'paused' || state.runId !== runId || state.outline.revision !== expected) {
+      throw new Error('大纲已更新或编辑已结束，请刷新后重试')
+    }
     const outline = { ...state.outline, markdown: value, revision: expected + 1 }
     update({ outline })
     return outline

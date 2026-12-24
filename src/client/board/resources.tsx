@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import { FileTypeIcon, IconDownloadOutlineRegular, fileExtension } from '@deepseek-ai/dsh-client-ui-primitives'
 import { fileAddressFor, fileMediaUrl } from '@deepseek-ai/dsh-util-workspace-path'
 import { relativePathSchema, type TaskSnapshot } from '../../types.ts'
 import type { Navigation } from '../navigation.ts'
@@ -6,8 +7,9 @@ import type { Conversation } from './projection.ts'
 
 export const DISPLAY_KIND = 'orchestratorDisplay'
 export type FileAction = 'preview' | 'download'
+export type FileSource = Pick<Conversation, 'parentSessionId' | 'childSessionId' | 'workspaceDir'>
 export type Resources = {
-  file(conv: Conversation, path: string, action: FileAction): Promise<string | void>
+  file(conv: FileSource, path: string, action: FileAction): Promise<string | void>
   display(conv: Conversation, task: TaskSnapshot): void
 }
 
@@ -66,16 +68,14 @@ export function PresentedDownload({ ctx, sessionId, actionUrl, useChat }: any) {
         } catch (e) { setError(e instanceof Error ? e.message : '下载失败') }
         finally { setBusy(false) }
       }}>
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-        <path d="M12 3v12m-5-5 5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/>
-      </svg>
+      <IconDownloadOutlineRegular size={16} />
     </button>
     {error && <small role="alert">{error}</small>}
   </>
 }
 
 export function createResources(ctx: any, navigation: Navigation, lead: string): Resources {
-  function check(conv: Conversation) {
+  function check(conv: FileSource) {
     if (lead !== conv.parentSessionId || !conv.childSessionId || !navigation.ready(lead)) {
       throw Error('来源会话已变化，请返回看板重试')
     }
@@ -109,19 +109,19 @@ export function ArtifactCard({ path, label, run }: {
 }) {
   const [busy, setBusy] = useState<FileAction>()
   const name = path.split(/[\\/]/).at(-1) ?? path
-  const ext = name.includes('.') ? name.split('.').at(-1)?.toUpperCase() : '文件'
+  const ext = fileExtension(path).toUpperCase() || '文件'
   const action = (type: FileAction) => (event: React.MouseEvent) => {
     event.stopPropagation()
     setBusy(type)
     void run(type).finally(() => setBusy(undefined))
   }
   return <span className="dsho-file">
-    <button type="button" disabled={!!busy} onClick={action('preview')} title={path}>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden><path d="M5 3h9l5 5v13H5zM14 3v6h5M8 13h8m-8 4h5"/></svg>
-      <span><strong>{label || name}</strong><small>{busy === 'preview' ? '正在打开…' : ext}</small></span>
+    <button type="button" className="dsho-file-preview" disabled={!!busy} onClick={action('preview')} title={path}>
+      <span className="dsho-file-icon"><FileTypeIcon path={path} size={20} /></span>
+      <span className="dsho-file-meta"><strong>{label || name}</strong><small>{busy === 'preview' ? '正在打开…' : ext}</small></span>
     </button>
-    <button type="button" disabled={!!busy} onClick={action('download')} aria-label={`下载 ${name}`} title="下载">
-      {busy === 'download' ? '…' : <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>}
+    <button type="button" className="dsho-download" disabled={!!busy} onClick={action('download')} aria-label={`下载 ${name}`} title="下载">
+      {busy === 'download' ? '…' : <IconDownloadOutlineRegular size={16} />}
     </button>
   </span>
 }

@@ -18,15 +18,17 @@ function createHarness() {
   const tabDispose = vi.fn()
   const slotDisposes = [vi.fn(), vi.fn(), vi.fn(), vi.fn()]
   const checkWorkerTools = vi.fn(async (_request: { target: string; tools: string[] }) => ({ ok: true, value: { missing: [] as string[] } }))
-  const scopedRemote = { ...rootRemote, orchestrator: { snapshot, checkWorkerTools } }
+  const scopedRemote = { ...rootRemote, orchestrator: { snapshot, checkWorkerTools, leadBinding: vi.fn(async () => ({ ok: true, value: { sessionId: null } })) } }
   const getSnapshot = vi.fn(() => ({ value: { capabilityModules: [] as ModuleDocument[] }, revision: 1 }))
   const mutate = vi.fn(async (_ops: { op: string; path: string[]; value: ModuleDocument[] }[], _revision: number) => true)
   const uiWorkspace = { openSession: vi.fn() }
-  const sidebarRight = { openTab: vi.fn(), active: vi.fn(), isExpanded: vi.fn(() => false) }
+  const sidebarRight = { mounted: { subscribe: () => vi.fn(), getSnapshot: () => undefined }, openTab: vi.fn(), active: vi.fn(), isExpanded: vi.fn(() => false) }
   const interaction = { RequestView: vi.fn(), CardDialog: vi.fn(), DisplayView: vi.fn(), LegacyCardView: vi.fn() }
 
   const scoped: any = {
     remote: scopedRemote,
+    on: vi.fn(() => vi.fn()),
+    sessions: { list: { subscribe: () => vi.fn() } },
     provide: vi.fn(),
     uiSession: { adapter: { current: { getSnapshot: () => ({}), subscribe: () => vi.fn() } } },
     get: vi.fn((name: string) => name === 'dshInteractionClient' ? interaction : undefined),
@@ -67,6 +69,7 @@ describe('client orchestrator mount', () => {
     const harness = createHarness()
     await apply(harness.root as any)
 
+    expect(harness.scoped.remote.orchestrator.leadBinding).toHaveBeenCalledOnce()
     expect(harness.root.remote.$mount).toHaveBeenCalledOnce()
     expect(harness.root.inject).toHaveBeenCalledTimes(2)
     expect(harness.root.inject.mock.calls[0]![0]).toEqual(['remote.models', 'remote.orchestrator'])
@@ -76,7 +79,7 @@ describe('client orchestrator mount', () => {
       name: 'plugins.item',
       options: expect.objectContaining({ id: '@cmjt/dsh-orchestrator/settings', label: expect.any(Function) }),
     }))
-    expect(harness.entries.find(entry => entry.name === 'plugins.item')?.options.label()).toBe('司南·设置')
+    expect(harness.entries.find(entry => entry.name === 'plugins.item')?.options.label()).toBe('司南(Navi)')
     expect(harness.entries.some(entry => entry.name === 'plugins.row.config')).toBe(false)
     expect(harness.scoped.configForms.get).toHaveBeenCalledWith('may-dsh-orchestrator')
 

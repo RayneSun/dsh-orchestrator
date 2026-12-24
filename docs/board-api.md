@@ -1,6 +1,6 @@
 # Navi 任务看板数据接口
 
-> 面向下游应用开发者，对应仓库 `main` 的当前接口。正式版本请使用对应 Release 附带的接口文档。
+> 本文对应 `@cmjt/dsh-orchestrator@0.4.5`。接入其他版本时，请使用对应 Release 附带的接口文档。
 
 任务通过 `pendingRequests` 投影待答，通过 `uiRef` 引用 Interaction Core 的展示。当前配套版本见 [部署与回滚](deployment.md)。
 
@@ -8,15 +8,21 @@
 
 ### 1.1 数据源
 
-看板数据由插件的 Cordis/typert 远程服务提供，与 Web 前端看板同源。所有数据按主会话隔离：请求携带 `parentSessionId`，只返回该主会话下的子会话与任务。
+看板数据由插件的 Cordis/typert 远程服务提供，与 Web 前端看板同源。快照按 `parentSessionId` 隔离。无权访问主会话时请求失败。无权访问的子会话及其任务、历史来源和日程均不返回。
 
 包身份为 `@cmjt/dsh-orchestrator`，typert descriptor 前缀为 `@cmjt/dsh-orchestrator#orchestrator/`；DSH 暴露的方法路径仍为 `orchestrator/<method>`。
 
 ### 1.2 远程方法
 
+**leadBinding**（读取固定会话）
+
+调用 `orchestrator/leadBinding`，请求为 `{}`，返回 `{ sessionId: string | null }`。未绑定或无权访问时返回 `null`。Web 冷启动时据此过滤左栏，并在 DSH 恢复固定会话后打开看板。读取不触发创建或认领。
+
 **openLead**（打开司南）
 
-调用 `orchestrator/openLead`，请求为 `{ workspaceId?: string }`，返回 `{ sessionId: string }`。首次进入时，按有任务记录、有对话内容、空白会话的顺序，在可访问的司南根会话中选择。同一档优先复用最近更新的会话。找不到候选时在指定工作区创建。绑定保存在同一存储域的 `bindings/lead.json` 中，后续可跨工作区复用。已绑定会话被归档或失去访问权限时返回错误。此方法只在主动打开司南时调用。
+调用 `orchestrator/openLead`，请求为 `{}`，返回 `{ sessionId: string }`。旧客户端传入的 `workspaceId` 仅作兼容接收。未绑定时，宿主按真实路径创建或复用 `~/Navi`，只从该工作区的可访问司南根会话中选择。有任务记录的优先，其次为有对话内容的会话，最后为空白会话。同一档优先复用最近更新的会话。找不到候选时在该工作区创建。绑定保存在同一存储域的 `bindings/lead.json` 中，后续可跨工作区复用。已绑定会话被归档或失去访问权限时返回错误。此方法只在主动打开司南时调用。固定会话的预设投影未就绪时短暂重试。预设已经变化且会话有内容时保留原数据并报错。
+
+DSH RC3 的插件实例在运行期间限制原生创建、切换预设和分叉。仅入口能初始化固定主会话。空白主会话按原 ID 恢复，普通新会话跳过该 ID。白日梦和断舍离按已登记的会话与工作目录创建各自的维护会话。升级宿主时需复测这些方法与原生插槽。
 
 **snapshot**（拉取全量）：
 
@@ -24,9 +30,24 @@
 |---|---|
 | 远程方法 | `orchestrator/snapshot` |
 | 请求 | `{ "parentSessionId": "<主会话 sessionId>" }` |
-| 响应 | `{ "conversations": Conversation[], "tasks": Task[], "schedules": Schedule[] }` |
+| 响应 | `{ "conversations": Conversation[], "tasks": Task[], "schedules": Schedule[], "archivedSources"?: ArchivedSource[] }` |
 | 排序 | 三个数组均按 `createdAt` 升序 |
-| 说明 | Conversation 均为该主会话的子会话；Task 只包含属于这些子会话的任务；Schedule 为主会话 scope 的全部用户日程（跨子会话汇总，`conversationTitle` 投影来源会话名） |
+| 说明 | Conversation 包含可访问且未归档的子会话。Task 仅包含这些子会话的任务。Schedule 汇总可访问子会话的个人日程，含已归档来源，`conversationTitle` 为来源会话名 |
+
+归档后的会话与任务不再出现在 `conversations`、`tasks` 中。若有历史投递或关联日程，`archivedSources` 提供对应的 `{ id, title, parentSessionId, childSessionId, workspaceDir?, messageIds: string[] }`，用于将历史来源显示为不可跳转的「已归档」引用，并定位日程附件。日程仍可独立勾选。
+
+**archiveConversation**（用户确认永久归档）
+
+| 项 | 值 |
+|---|---|
+| 远程方法 | `orchestrator/archiveConversation` |
+| 请求 | `{ parentSessionId: string, conversationId: string, revision: number }` |
+| 响应 | `{ ok: true }`，已归档时幂等成功 |
+| 校验 | 主会话归属和主、子会话访问权限。使用打开确认框时的 Conversation 版本，版本变化后刷新并重新确认 |
+
+此操作不可撤销。宿主使用 DSH 原生归档停止执行和关联定时任务，撤销待答，清除待投递结果。历史 ID 不再接受查询和派发。看板应在成功后刷新快照。
+
+司南工具 `orchestrator_archive({ conversationIds: string[] })` 接受一个或多个 ID，返回 `{ archived: string[], skipped: { conversationId, error }[] }`。普通会话仅在用户明确要求清理或放弃事项时使用。「断舍离」使用同一工具，只能归档本轮候选，提交前重新检查资格和版本，禁止强制停止。
 
 **setScheduleStatus**（用户画勾/取消日程）：
 
@@ -34,7 +55,7 @@
 |---|---|
 | 远程方法 | `orchestrator/setScheduleStatus` |
 | 请求 | `{ "scheduleId": "sch_<uuid>", "status": "pending" \| "done" }` |
-| 响应 | `{ "ok": true }`。日程不存在或已作废时返回错误 |
+| 响应 | `{ "ok": true }`。日程不存在、已作废、来源缺失或无权访问主会话或子会话时返回错误 |
 | 说明 | 目标状态只接受 pending / done。done 写 `completedBy: "user"`，pending 清除 completedBy。已作废日程应禁用勾选 |
 
 作答和媒体由 Core 的 `dshInteraction` 远程服务提供。以 `Conversation.childSessionId` 与 `Task.pendingRequests[].requestId` 订阅共享请求，提交时携带当前 `revision`。Core 仲裁首份有效答复，关闭视图不会取消等待。
@@ -77,7 +98,7 @@
 
 ## 3. Task（子任务 / TaskRun）
 
-Task 是子会话内的一条工作记录（一次 dispatch 或改单）。
+Task 是子会话内的一条工作记录，可由一次派发、改单或通用子会话续聊中的首条有效状态上报开启。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -179,7 +200,7 @@ Worker 需要交付卡片时填写 `task_completed.uiRef`。若把完整的 `dsh
 | queued | 已入队，Worker 轮次未开始 | — |
 | running | 执行中 | header / progressNote / progressSteps |
 | input_required | 待用户操作。子会话显示内嵌问答，看板提供同一请求的弹框入口 | pendingRequests |
-| paused | 当前轮次结束，等待用户在原子会话发送新消息。Conversation 同步为 paused，保留 activeTaskId | pause |
+| paused | 当前轮次结束，等待用户在原来的子会话发送新消息。Conversation 同步为 paused，保留 activeTaskId | pause |
 | completed | 完成 | result 必填 |
 | failed | 失败（含系统阻碍） | error 必填；系统阻碍加 reasonCode |
 | interrupted | 改单接管、用户手动停止或重启恢复 | cancelledReason |
@@ -193,9 +214,9 @@ task_failed         { header?, progressNote?, error: string ★, reasonCode? }  
 task_todo           { create?: ScheduleNew[], update?: ScheduleUpdate[] }   日程 CRUD，与任务状态无关
 ```
 
-- 专项工具及「任务上报」提示词只对 Lead 派发的当前受管轮次开放。Worker 开工和关键进展时用 `task_running` 更新看板，准备好制品、展示卡和待办更新后单独提交终态。
+- 通用子会话持续挂载上报工具及「任务上报」提示词，专用 Worker 按受管轮次装配。上报只写入当前绑定任务。Worker 开工和关键进展时用 `task_running` 更新看板，准备好制品、展示卡和待办更新后单独提交终态。
 - Core 请求处于待答时，Host 投影 `input_required`。
-- Task 终态落盘时关闭该代次的 Core 交互，避免 RC1 同一工具批次的后续调用留下待答。领域提交成功后结束本轮，同一轮次的同一终态报告可幂等重试。
+- Task 终态落盘时关闭该代次的 Core 交互，避免同一工具批次的后续调用留下待答。成功结算后生成原生文件卡，模型仍可在本轮继续回复。同一轮次的同一终态报告可幂等重试。
 - `task_todo` 由 Worker 配置启用，返回最新 `todos`，无任务状态迁移。其提示词说明用户待办、内部步骤和会话原生日程的各自用途。
 - `reasonCode` 取值为 `permission_denied / configuration / dependency / network / resource / runtime`。
 
@@ -205,7 +226,9 @@ task_todo           { create?: ScheduleNew[], update?: ScheduleUpdate[] }   日�
 
 看板通过 Core 的 RequestView 观察本窗口的提交回执。答复被接受，且暂停快照匹配当前司南会话、子会话、活动任务和请求时，复用「打开子会话」入口。切走或超时后仍可手动打开。快照不暴露内部暂停事件和队列消息 ID。
 
-发送到原子会话的首条合格真人消息进入新轮次时恢复同一 Task。Host 在工具清单捕获前装配本轮任务工具和提示词，入轮后持久化并广播 `commands/change`。打开历史、保存草稿、暂停前已在队列中的输入和单独触发的原生日程均保持暂停。合格真人消息和日程同批进入时仍可续接。重启保留已经落库的暂停任务。
+用户在原来的子会话中发送的首条合格消息进入新轮次时，恢复同一 Task。入轮后持久化并广播 `commands/change`。打开历史、保存草稿、暂停前已在队列中的输入和单独触发的原生日程均保持暂停。合格真人消息和日程同批进入时仍可续接。重启保留已经落库的暂停任务。
+
+通用子会话在上一任务结算后收到真人消息时，首条通过校验且被 Core 接受的 `task_running`、`task_completed` 或 `task_failed` 在同一 Conversation 下创建新 Task。看板沿用当前会话的卡片，经 `commands/change` 刷新，新任务默认静默。普通聊天保留上一轮任务，单独调用 `task_todo` 只更新待办。真人消息与有效的司南派发同批入轮时使用派发所绑定的任务。
 
 [从产品源码构建暂停与续接演示](demo/README.md)
 
@@ -221,7 +244,7 @@ task_todo           { create?: ScheduleNew[], update?: ScheduleUpdate[] }   日�
 | failed | 失败 | 红 |
 | interrupted | 已中断 | 灰 |
 
-会话头徽标跟随最新任务；静默显示 🚫；Conversation 与 Task 各自的 `hasActiveSchedule` 显示 ⏰。Conversation 只要仍有原生活动 schedule 就显示（兼容未关联的旧数据），Task 只显示自己的活动关联。
+会话头徽标跟随当前或最近任务。静默图标取自任务的 `silent`。定时图标取自会话的 `hasActiveSchedule`，包括尚未关联到任务的原生活动日程。Task 的 `hasActiveSchedule` 仅反映它自身关联的活动日程。
 
 Web 看板优先显示当前轮的待答状态，其次使用该轮任务的状态。按 `activeTaskId ?? lastTaskId` 查不到有效任务时使用 `Conversation.state`。
 

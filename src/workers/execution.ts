@@ -13,7 +13,7 @@ export interface WorkerExecution {
   readonly turn: number
   readonly messageId: string
   readonly origin: Origin
-  readonly resumeFrom?: string
+  readonly userInput?: { message: UserMessage; resumeFrom?: string }
   resumeCommit?: Promise<void>
   concludingCalls?: Map<string, string[]>
   progressSteps?: ProgressStep[]
@@ -78,15 +78,19 @@ export class WorkerExecutions {
     this.openTurn = this.lastTurn = turn
   }
 
-  claim(message: UserMessage, turn: number, receivedAt: string, resume?: { taskId: string; source: ResumeSource }): void {
+  claim(message: UserMessage, turn: number, receivedAt: string, userTask?: { taskId: string; source?: ResumeSource }): void {
     const dispatchedTaskId = this.discard(message.id)
     if (turn !== this.openTurn) return
-    const continuation = message.source.kind === 'user' && resume && !resume.source.queuedMessageIds.includes(message.id)
-      ? resume : undefined
+    const input = message.source.kind === 'user' && !userTask?.source?.queuedMessageIds.includes(message.id)
+      ? userTask : undefined
     const current = this.execution
-    // RC3 can claim a scheduled message before the user's turn in the same batch.
-    if (current && !(continuation && current.origin.schedule && !current.entered)) return
-    const taskId = message.source.kind === 'orchestrator' ? dispatchedTaskId : continuation?.taskId
+    const dispatch = message.source.kind === 'orchestrator' ? dispatchedTaskId : undefined
+    // A claimed batch can mix sources. Prefer the dispatch binding, then a human message, then a schedule.
+    const taskId = dispatch ?? input?.taskId
+    if (current) {
+      const supersedes = current.origin.schedule ? taskId : current.userInput && dispatch
+      if (current.entered || !supersedes) return
+    }
     let origin: Origin
     if (taskId) origin = { taskId }
     else if ((message.source.kind as string) === 'schedule') {
@@ -95,7 +99,7 @@ export class WorkerExecutions {
     current?.controller.abort()
     this.execution = {
       id: crypto.randomUUID(), turn, messageId: message.id, origin, rootCalls: new Set(), controller: new AbortController(),
-      ...(continuation && { resumeFrom: continuation.source.eventId }),
+      ...(input && { userInput: { message, resumeFrom: input.source?.eventId } }),
       ...(taskId && { artifacts: new Map(), presentedFiles: new Set<string>() }),
       entered: false, revoked: false, interactionsClosed: false,
     }
@@ -104,7 +108,7 @@ export class WorkerExecutions {
 
   continuation(turn: number): WorkerExecution | undefined {
     const execution = this.execution
-    return execution?.turn === turn && execution.resumeFrom ? execution : undefined
+    return execution?.turn === turn && execution.userInput?.resumeFrom ? execution : undefined
   }
 
   enter(messageId: string): WorkerExecution | undefined {

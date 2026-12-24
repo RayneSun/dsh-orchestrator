@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { NAVI_ENGLISH_NAME, NAVI_NAME } from '../src/identity.ts'
 import { deliveryNotice, LEAD_PROMPT, renderWorkerCapabilities, todoStatusSection, WORKER_PROMPT } from '../src/messages.ts'
 import { createConversation, createTask, type ConversationRecord, type TaskRecord } from '../src/types.ts'
 
@@ -100,7 +101,7 @@ describe('todoStatusSection 投递附言', () => {
 
 describe('prompt 编排约定', () => {
   it('Lead 固定提示词保留路由规则，能力和上报协议由各自的运行时上下文提供', () => {
-    expect(LEAD_PROMPT).toContain('名称由产品固定')
+    expect(LEAD_PROMPT.startsWith(`你是${NAVI_NAME}（${NAVI_ENGLISH_NAME}）`)).toBe(true)
     expect(LEAD_PROMPT).not.toMatch(/制作 PPT|DSH-UI 可视化|ECharts|数学函数图像|记忆管理/)
     expect(LEAD_PROMPT).toContain('需要进一步执行的任务交给具备相应能力的 Worker')
     expect(LEAD_PROMPT).toContain('按「Worker 能做什么」选择通用或专用预设')
@@ -109,6 +110,12 @@ describe('prompt 编排约定', () => {
     expect(LEAD_PROMPT).not.toContain('schedule_create')
     expect(LEAD_PROMPT).not.toContain('list/keyvalue')
     expect(LEAD_PROMPT).not.toContain('startAt/endAt/remindAt')
+  })
+
+  it('归档必须由用户明确提出，临时停止和文件清理不触发归档', () => {
+    expect(LEAD_PROMPT).toMatch(/仅当用户明确.*归档子会话时，调用 orchestrator_archive/)
+    expect(LEAD_PROMPT).toContain('暂时停止、修改需求、清理文件或任务自然完成时不要归档')
+    expect(LEAD_PROMPT).toContain('范围或意图不清楚时先询问')
   })
 
   it('派发保留用户原文，只补充必要且已确认的信息', () => {

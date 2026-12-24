@@ -1,6 +1,6 @@
 import { NAVI_NAME } from '../../identity.ts'
 import React, { useEffect, useState } from 'react'
-import type { ProgressStep, TaskRecord, TaskSnapshot } from '../../types.ts'
+import type { ConversationRecord, ProgressStep, TaskRecord, TaskSnapshot } from '../../types.ts'
 import { modelDisplayName } from '../../model-info.ts'
 import type { BoardInteractionClient } from '../interaction.ts'
 import { legacyQuestionCards } from '../legacy-questions.ts'
@@ -108,27 +108,22 @@ export function TaskTime({ task }: { task: TaskSnapshot }) {
   return text ? <span>{text}</span> : null
 }
 
-export function LatestTask({ task, file, display, interaction: { LegacyCardView } }: {
+export function LatestTask({ task, status, file, display, interaction: { LegacyCardView } }: {
   task: TaskSnapshot
+  status: TaskSnapshot['status'] | ConversationRecord['state']
   file(path: string): React.ReactNode
   display(): void
   interaction: BoardInteractionClient
 }) {
-  const { delivery, progressNote, header, error, reasonCode, result } = task
-  const live = task.status === 'running' || task.status === 'queued'
+  const { delivery, error, reasonCode, result } = task
+  const live = status === 'running' || status === 'queued'
   const legacy = legacyQuestionCards(task.questions, task.answers).map((spec, i) => <LegacyCardView key={i} spec={spec} />)
   if (live) return <>
     <StepList steps={task.progressSteps} />
     {legacy}
   </>
   return <div className="dsho-detail">
-    {task.status !== 'completed' && (header || progressNote) && <div role="status" aria-live="polite">
-      <b>{header || '最新进度'}
-        <time dateTime={task.updatedAt} title="任务更新时间">{shortTime(task.updatedAt).slice(-5)}</time>
-      </b>
-      {progressNote}
-    </div>}
-    {task.status !== 'completed' && <StepList steps={task.progressSteps ?? []} />}
+    {status !== 'completed' && status !== 'input_required' && <StepList steps={task.progressSteps} />}
     {task.status === 'interrupted' && <div>{task.cancelledReason || '任务已中断'}</div>}
     {error && <div className="dsho-error"><b>失败原因{reasonCode && ' · ' + blockReasonLabels[reasonCode]}</b>{error}</div>}
     {result && <div><b>结果</b>{result}</div>}

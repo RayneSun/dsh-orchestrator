@@ -1,6 +1,6 @@
 {
   "name": "@cmjt/dsh-orchestrator",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "Navi（司南）是 DSH 的任务助理，负责安排子会话执行、跟进进度和汇总结果。",
   "type": "module",
   "main": "./lib/index.js",

@@ -1,24 +1,6 @@
-/**
- * 统一 Worker 权限策略：
- * 宿主自带与用户自行安装的工具全部可用（文件、命令、网页、浏览器、MCP、技能、
- * 定时任务、子智能体、后台任务等）；只禁高层编排循环（workflow/ralph）、
- * orchestrator 工具和旧宿主提问工具。
- */
-
-/** 高层编排循环：Worker 内再跑编排会产生失控的嵌套派发。 */
-const delegationPatterns = ['workflow', 'ralph']
-
-/** 前缀匹配：Lead 现在和将来新增的全部 orchestrator_* 工具都对 Worker 禁用。 */
-const orchestratorPatterns = ['orchestrator']
-
-/** 直接向用户提问的工具：Worker 使用 Core request_user_input 提问。 */
-const questionPatterns = ['ask_user', 'ask_user_question', 'ask-user']
-
-/** 旧 GenUI 入口：使用 Core create_ui 和结果引用。 */
-const genuiPatterns = ['render_ui', 'validate_dsh_ui']
-
-export const workerForbiddenPatterns = [...delegationPatterns, ...orchestratorPatterns, ...genuiPatterns]
-export const workerQuestionPatterns = questionPatterns
+/** 工具门控与模块配置共用前缀，匹配名称本身和下划线分隔的子项。 */
+export const workerForbiddenPatterns = ['workflow', 'ralph', 'orchestrator', 'render_ui', 'validate_dsh_ui']
+export const workerQuestionPatterns = ['ask_user', 'ask-user']
 
 /** 同时识别模型看到的 write 和内部的 tool:write 名称。 */
 function canonicalToolName(name: string): string {
@@ -30,7 +12,7 @@ function matchesAny(name: string, patterns: readonly string[]): boolean {
   return patterns.some(pattern => canonical === pattern || canonical.startsWith(`${pattern}_`))
 }
 
-/** 返回禁止原因；undefined 表示放行。本地 task_* 上报工具与用户安装的其他工具均放行。 */
+/** 仅检查编排和旧交互入口，预设和模块的工具白名单另行校验。 */
 export function isWorkerToolForbidden(toolName: string): string | undefined {
   if (matchesAny(toolName, workerQuestionPatterns)) {
     return '请使用 Core 的 request_user_input 提问'

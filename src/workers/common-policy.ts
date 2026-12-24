@@ -1,8 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createSystemMessage, type ContextFormed } from '@deepseek-ai/dsh-llm'
+import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { SessionSeq } from '@deepseek-ai/dsh-session'
 import { commonWorkerToolNames } from '../capabilities.ts'
 import type { ModuleTarget } from './modules.ts'
 import { moduleContextName, skillLookup } from './module-context.ts'
@@ -10,6 +11,7 @@ import { legacyContexts, runtimeContexts } from './prompt-policy.ts'
 import type { SkillRegistry } from './skills.ts'
 import { isWorkerReportTool } from './tools.ts'
 import { memoryReadToolName } from '../memory/names.ts'
+import { retireHistoryNodes } from '../session-history.ts'
 
 const defaultTools = new Set(commonWorkerToolNames)
 const retiredSkillText = '该 Skill 在当前预设中已不可用。'
@@ -59,6 +61,7 @@ export function installSkillHistoryPolicy(host: Context, agent: Agent, registry:
     let changed = previousSkills !== signature
     const after = changed ? -1 : checkedThrough
     previousSkills = signature
+    const retired = new Set<SessionSeq>()
     for (const seq of [...agent.session.surface.nodes]) {
       if (seq <= after) continue
       checkedThrough = Math.max(checkedThrough, seq)
@@ -70,8 +73,7 @@ export function installSkillHistoryPolicy(host: Context, agent: Agent, registry:
         const block = section && message.content[section.contentIndex]
         if (block?.type === 'text' && /^# 可用 Skill\n\n(?:- `|<available_skills>\n)/.test(block.text)) {
           // The unattributed placeholder asks DSH to rebuild effective system sections this step.
-          agent.session.append('system/message', { turn, step, message: createSystemMessage('') }, intent)
-          changed = true
+          retired.add(seq)
         }
       }
       if (registry && event?.type === 'tool/result' && !event.data.message.isError
@@ -96,7 +98,7 @@ export function installSkillHistoryPolicy(host: Context, agent: Agent, registry:
       const oldSections = source.kind === 'runtime-context' && source.form === 'snapshot' ? source.sections : []
       const sections = oldSections.filter(({ name }) => restrictContexts ? runtimeContexts.has(name) : !legacyContexts.has(name))
       if (excluded(source) || !sections.length && oldSections.length) {
-        agent.session.append('system/message', { turn, step, message: createSystemMessage('') }, intent)
+        retired.add(seq)
       } else if (sections.length !== oldSections.length) {
         agent.session.append('user/message', {
           ...event.data,
@@ -106,10 +108,12 @@ export function installSkillHistoryPolicy(host: Context, agent: Agent, registry:
       } else continue
       changed = true
     }
+    retireHistoryNodes(scoped, agent, turn, step, signal, retired)
+    for (const seq of retired) checkedThrough = Math.min(checkedThrough, seq - 1)
     return {
       ...decision,
       messages: decision.messages.filter(message => !excluded(message.source)),
-      ...(changed && { startsRequestSeries: true }),
+      ...((changed || retired.size > 0) && { startsRequestSeries: true }),
     }
   }, { prepend: true }))
 }
